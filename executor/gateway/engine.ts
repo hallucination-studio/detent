@@ -43,6 +43,15 @@ export interface GatewayOptions extends CarrierHooks {
 
 const denied = (reason: string): GatewayDispatchResult => ({ tier: 'DENY', outcome: 'denied', reason });
 const success = (status: number) => status >= 200 && status < 300;
+function aliasScope(owner: Partition, service: Extract<ResolvedService, { kind: 'git' }>) {
+  if (service.provider === 'gitlab' && visible(service.level, owner.audience))
+    return JSON.stringify([owner.permissionDomain, service.id, service.origin]) + ':';
+}
+
+function crossFormatHub(ids: HubRepoIds | undefined, repo: string | number) {
+  const numeric = /^\d+$/.test(normalizeRepoKey(repo));
+  return ids && [...ids].some(id => /^\d+$/.test(normalizeRepoKey(id)) !== numeric);
+}
 const definiteApplied = (result: ExchangeResult) => result.exitCode === undefined
   ? [200, 201, 204].includes(result.status) : result.exitCode === 0;
 const definiteNoEffect = (result: ExchangeResult) => result.exitCode === undefined &&
@@ -53,7 +62,7 @@ const SAFE_AUTOMATIC_DENY_REASONS = new Set([
   'SCHEMA_DENIED', 'MULTIPLE_STATEMENTS', 'SQL_READ_ONLY', 'INVALID_SQL', 'INVALID_SQL_PARAMS',
   'SQL_TLS_ERROR', 'SQL_AUTH_FAILED', 'SQL_CONNECT_FAILED', 'SQL_TIMEOUT', 'SQL_QUERY_ERROR', 'SQL_READ_FAILED',
   'INVALID_MINT_PARAMETER', 'MINT_FAILED', 'MISSING_CREDENTIAL',
-  'REDIRECT_DENIED', 'UNSAFE_BINARY_RESPONSE', 'PROTECTION_HELD', 'HOST_DENIED',
+  'REDIRECT_DENIED', 'UNSAFE_BINARY_RESPONSE', 'PROTECTION_HELD', 'HOST_DENIED', 'STALE',
 ]);
 const KNOWN_INTERNAL_ERROR_CODES = new Set([
   ...SAFE_AUTOMATIC_DENY_REASONS,
@@ -63,7 +72,7 @@ const KNOWN_INTERNAL_ERROR_CODES = new Set([
 ]);
 const KNOWN_DRIVER_ERROR_CODES = new Set([
   'ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH', 'ECONNRESET', 'EPIPE', 'EACCES',
-  'EPERM', 'ABORT_ERR', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET',
+  'EPERM', 'ABORT_ERR', 'UPSTREAM_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET',
   'ERR_TLS_CERT_ALTNAME_INVALID', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN',
   'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'CERT_HAS_EXPIRED',
 ]);
@@ -88,6 +97,7 @@ function actionName(r: GatewayActionRequest) {
     case 'cli': return r.serviceId + ' ' + (r.args[0] ?? '');
     case 'ssh': return r.serviceId + ' ' + r.command.split(/\s/)[0];
     case 'sql': return r.serviceId;
+    case 'plan': return r.plan.split('\n')[0]?.replace(/^#+\s*/, '').trim().slice(0, 120) || 'plan';
   }
 }
 
@@ -172,6 +182,10 @@ export class RatchetGateway implements GatewayService {
     return state.maxTaintLevel;
   }
 
+  private planService(owner: Partition): ResolvedService {
+    return { kind: 'plan', id: 'plan', level: owner.audience, allSecrets: [], canWrite: true };
+  }
+
   private service(id: string, owner: Partition): ResolvedService {
     const s = this.options.keyring.get(id);
     if (!s || !visible(s.level, owner.audience)) throw Error('AUDIENCE_DENIED');
@@ -184,18 +198,16 @@ export class RatchetGateway implements GatewayService {
 
   private async resolveRepoAliases(owner: Partition, service: ResolvedService, request: GatewayActionRequest,
     hub?: HubSnapshot): Promise<RepoAliases | undefined> {
-    if (service.kind !== 'git' || service.provider !== 'gitlab' || !visible(service.level, owner.audience) ||
-        request.carrier !== 'git' || !('repo' in request)) return;
+    if (service.kind !== 'git' || request.carrier !== 'git' || !('repo' in request)) return;
+    const scope = aliasScope(owner, service);
     const { repo } = request;
-    if (repo === undefined) return;
+    if (!scope || repo === undefined) return;
     const key = normalizeRepoKey(repo);
-    const scope = JSON.stringify([owner.permissionDomain, service.id, service.origin]) + ':';
     const cached = this.repoAliases.get(scope + key);
     if (cached && this.aliasExpiry.get(scope + key)! > Date.now()) return new Map([[key, cached]]);
     const hubIds = this.options.hubRepoIds;
     if (isHubRepo(hubIds, repo)) return;
-    const numeric = /^\d+$/.test(String(repo).trim());
-    const crossFormat = hubIds && [...hubIds].some(id => /^\d+$/.test(String(id).trim()) !== numeric);
+    const crossFormat = crossFormatHub(hubIds, repo);
     if (!crossFormat && Object.values(hub?.governance.projects ?? {})
       .some(p => p.repos.some(id => matchesRepoIdentity(id, repo)))) return;
 
@@ -238,6 +250,10 @@ export class RatchetGateway implements GatewayService {
 
   private async execute(owner: Partition, r: GatewayActionRequest, guards: WriteGuards & { readOnlyFs?: boolean } = {},
     repoAliases?: RepoAliases): Promise<ExchangeResult> {
+    if (r.carrier === 'plan') {
+      await guards.beforeSend?.();
+      return { status: 200, data: { approved: true } };
+    }
     const s = this.service(r.serviceId, owner);
     if (s.kind === 'http' && r.carrier === 'http') return executeHttpExchange(s, r, guards, () => this.secretValues());
     if (s.kind === 'git' && r.carrier === 'git') return executeGitAction(s, r, {
@@ -351,7 +367,8 @@ export class RatchetGateway implements GatewayService {
       request = structuredClone(gatewayActionRequestSchema.parse(input));
       meta = structuredClone(gatewayCallMetaSchema.parse(rawMeta));
     } catch { return denied('INVALID_REQUEST'); }
-    const service = this.options.keyring.get(request.serviceId);
+    if (request.carrier === 'plan' && (meta.precheck || meta.reconcile)) return denied('INVALID_REQUEST');
+    const service = request.carrier === 'plan' ? this.planService(owner) : this.options.keyring.get(request.serviceId);
     if (!service) return denied('UNKNOWN_SERVICE');
     const hub = await this.options.currentHub();
     let repoAliases: RepoAliases | undefined;
@@ -368,7 +385,7 @@ export class RatchetGateway implements GatewayService {
     let protectionEpoch: number;
     try { protectionEpoch = await this.protection({ ...c, serviceId: service.id }); }
     catch { return denied('PROTECTION_HELD'); }
-    const ids = [service.id];
+    const ids = request.carrier === 'plan' ? [] : [service.id];
     let level = service.level;
     let baseline;
     try {
@@ -389,13 +406,14 @@ export class RatchetGateway implements GatewayService {
     const id = code();
     const effectId = digest([owner.permissionDomain, service.id, meta.idempotencyKey ?? [requestDigest, baseline.baselineDigest ?? id]]);
     const clean = (value: string) => redactSecretsOnly(value, this.secretValues());
+    const baselineNote = meta.precheck ? '已记录预检样本，执行后仍需核实实际影响。' : '未提供现场基线，无法核实目标是否已变化。';
     const proposal: ActionProposal = {
       id, owner, sessionId, project: c.project, environment: c.environment, resourceScope: c.resourceScope,
       effectId, requestDigest, policyDigest: this.policyDigest(hub, owner, ids), protectionEpoch,
       carrier: request.carrier, serviceId: service.id, frozenRequest: request,
       summary: clean(meta.summary ?? actionName(request)), rollbackHint: meta.rollbackHint && clean(meta.rollbackHint),
       precheck: meta.precheck, reconcile: meta.reconcile, ...baseline,
-      unknowns: meta.precheck ? '已记录预检样本，执行后仍需核实实际影响。' : '未提供现场基线，无法核实目标是否已变化。',
+      unknowns: request.carrier === 'plan' ? '方案仅锁定实施范围与步骤，后续具体变更仍按网关边界逐项核验。' : baselineNote,
       minApprovers, eligibleApprovers, autoApproveEligible: eligible, autoApproveRuleId: c.autoApproveRuleId, level,
       createdAt: new Date(now).toISOString(), expiresAt: new Date(now + (this.options.proposalTtlSeconds ?? 900) * 1000).toISOString(),
     };
@@ -465,12 +483,15 @@ export class RatchetGateway implements GatewayService {
         truncated: result.truncated, observedAt, taintLevel };
     } catch (error) {
       const msgCode = error instanceof Error && KNOWN_INTERNAL_ERROR_CODES.has(error.message) ? error.message : undefined;
+      const errName = (error as { name?: unknown })?.name ?? (error as { cause?: { name?: unknown } })?.cause?.name;
       const rawDriverCode = (error as { code?: unknown })?.code ?? (error as { cause?: { code?: unknown } })?.cause?.code;
-      const driverCode = typeof rawDriverCode === 'string' && KNOWN_DRIVER_ERROR_CODES.has(rawDriverCode) ? rawDriverCode : undefined;
-      const code = msgCode ?? driverCode ?? 'UNKNOWN';
+      const normalizedDriverCode = errName === 'TimeoutError' || rawDriverCode === 'UND_ERR_HEADERS_TIMEOUT' || rawDriverCode === 'UND_ERR_BODY_TIMEOUT'
+        ? 'UPSTREAM_TIMEOUT'
+        : typeof rawDriverCode === 'string' && KNOWN_DRIVER_ERROR_CODES.has(rawDriverCode) ? rawDriverCode : undefined;
+      const code = msgCode ?? normalizedDriverCode ?? 'UNKNOWN';
       let reason = 'EXCHANGE_FAILED';
       if (sending) reason = 'SEND_UNCERTAIN';
-      else if (read && msgCode === 'CONNECT_FAILED') reason = msgCode;
+      else if (read && (msgCode === 'CONNECT_FAILED' || msgCode === 'INVALID_RESPONSE')) reason = msgCode;
       else if (msgCode && SAFE_AUTOMATIC_DENY_REASONS.has(msgCode)) reason = msgCode;
       console.warn('GATEWAY_EXCHANGE_FAILED', JSON.stringify({ serviceId: s.id, carrier: r.carrier, read, reason, code }));
       return denied(reason);
@@ -498,21 +519,49 @@ export class RatchetGateway implements GatewayService {
   bound(id: string) { return this.seals.hasAsync(id + '.thread'); }
   voted(id: string) { return this.seals.hasAsync(id + '.vote'); }
   async votes(id: string) { return await this.optional<ApprovalVote[]>(id + '.votes') ?? []; }
-  receipt(id: string) { return this.optional<ExecutionReceipt>(id + '.receipt'); }
+  async receipt(id: string) {
+    const r = await this.optional<ExecutionReceipt>(id + '.receipt');
+    if (r && r.status !== 'waiting') {
+      const p = await this.optional<ActionProposal>(id + '.proposal');
+      if (p) this.trackReceipt(p, r);
+    }
+    return r;
+  }
+
+  private assertAutoReviewAllowed(p: ActionProposal, hub: HubSnapshot | undefined,
+    service: ResolvedService, repoAliases?: RepoAliases) {
+    if (!hub || hub.isBootstrap || p.minApprovers !== 1 || p.autoApproveRuleId !== undefined ||
+        ['schedule', 'webhook'].includes(p.owner.channel))
+      throw Error('POLICY_NOT_DELEGATED');
+    const r = p.frozenRequest;
+    const hubIds = this.options.hubRepoIds;
+    if (r.carrier === 'plan' || isHubRepo(hubIds, p.project, repoAliases) ||
+        r.carrier === 'git' && (!('repo' in r) || r.repo === undefined || isHubRepo(hubIds, r.repo, repoAliases)))
+      throw Error('POLICY_NOT_DELEGATED');
+    if (r.carrier !== 'http') return;
+    if (service.kind !== 'http') throw Error('POLICY_NOT_DELEGATED');
+    const origin = new URL(service.origin).origin;
+    for (const candidate of this.options.keyring.values()) {
+      if (candidate.kind === 'git' && new URL(candidate.origin).origin === origin) throw Error('POLICY_NOT_DELEGATED');
+    }
+  }
 
   private async current(p: ActionProposal, policyRef?: string) {
     if (expired(p)) throw Error('EXPIRED');
     const hub = await this.options.currentHub();
-    const ids = [p.serviceId, ...[p.precheck, p.reconcile].flatMap(check => check ? [check.serviceId] : [])];
+    const ids = p.carrier === 'plan' ? [] : [p.serviceId];
+    for (const check of [p.precheck, p.reconcile]) if (check) ids.push(check.serviceId);
     if (this.policyDigest(hub, p.owner, ids) !== p.policyDigest) throw Error('POLICY_CHANGED');
     await this.protection(p, p.protectionEpoch);
     const request = p.frozenRequest;
-    const service = this.service(p.serviceId, p.owner);
+    const service = request.carrier === 'plan' ? this.planService(p.owner) : this.service(p.serviceId, p.owner);
     const repoAliases = await this.resolveRepoAliases(p.owner, service, request, hub);
-    if (policyRef || request.carrier === 'git') {
+    const isAutoReview = policyRef === 'jev/auto-review';
+    if (isAutoReview) this.assertAutoReviewAllowed(p, hub, service, repoAliases);
+    if ((policyRef && !isAutoReview) || request.carrier === 'git') {
       const c = classifyRequest({ service, request, repoAliases,
         owner: p.owner, meta: p, hub, hubRepoIds: this.options.hubRepoIds });
-      if (policyRef && (!p.autoApproveEligible || p.autoApproveRuleId !== policyRef || c.autoApproveRuleId !== policyRef ||
+      if (policyRef && !isAutoReview && (!p.autoApproveEligible || p.autoApproveRuleId !== policyRef || c.autoApproveRuleId !== policyRef ||
           !await this.ruleAllows(hub, request, p.owner, policyRef, repoAliases))) throw Error('POLICY_NOT_DELEGATED');
       const approvers = this.approvers(hub, request, c, repoAliases);
       if (c.tier !== 'GATED' || c.project !== p.project || approvers.minApprovers !== p.minApprovers ||
@@ -591,6 +640,24 @@ export class RatchetGateway implements GatewayService {
     });
   }
 
+  async authorizeAutoReview(id: string, reviewer: string) {
+    return this.seals.voting(id, async lease => {
+      const p = await this.proposal(id);
+      if (await this.rejected(id)) throw Error('ALREADY_REJECTED');
+      const approver = reviewer.trim();
+      const principal = approver.startsWith('jev:') ? approver.slice(4).trim() : '';
+      if (!principal || !p.eligibleApprovers.includes(principal) || await this.voted(id) || (await this.votes(id)).length)
+        throw Error('POLICY_NOT_DELEGATED');
+      const policyRef = 'jev/auto-review';
+      await this.current(p, policyRef);
+      if (this.options.onAutoApproveBudget && !await this.options.onAutoApproveBudget(p)) throw Error('BUDGET_EXCEEDED');
+      lease?.assertHeld();
+      if (!await this.bound(id)) await this.bind(id, p.owner, policyRef + '/' + approver, 0);
+      const thread = await this.seals.getAsync<ApprovalThread>(id + '.thread');
+      return this.issue(p, thread, { policyRef, source: p.policyDigest, approver, authorizedAt: Date.now() });
+    });
+  }
+
   private async record(p: ActionProposal, status: ExecutionReceipt['status'], summary: string,
     result?: ExchangeResult, fact?: Receipt) {
     const output = result ? scrub(result.data, this.secretValues()) : undefined;
@@ -613,7 +680,7 @@ export class RatchetGateway implements GatewayService {
   private trackReceipt(p: ActionProposal, receipt: ExecutionReceipt) {
     if (p.sessionId && receipt.status !== 'waiting') {
       this.activeState(p.sessionId)?.pendingProposals.delete(p.id);
-      if (receipt.status === 'confirmed') this.confirmMutation(p.sessionId, receipt.executedAt, p.id);
+      if (receipt.status === 'confirmed' && p.carrier !== 'plan') this.confirmMutation(p.sessionId, receipt.executedAt, p.id);
     }
     return receipt;
   }
@@ -621,21 +688,23 @@ export class RatchetGateway implements GatewayService {
   private async fromFact(p: ActionProposal, fact: Receipt, result?: ExchangeResult) {
     if (fact.attemptId !== p.id || fact.effectId !== p.effectId || fact.targetDigest !== targetDigest(p))
       throw Error('BINDING_MISMATCH');
-    const status = fact.outcome === 'CONFIRMED' ? 'confirmed' : fact.outcome !== 'PROVEN_NO_EFFECT' ? 'partial'
-      : result?.status === 412 ? 'stale' : 'failed';
+    let status: ExecutionReceipt['status'] = 'partial';
+    if (fact.outcome === 'CONFIRMED') status = 'confirmed';
+    else if (fact.outcome === 'PROVEN_NO_EFFECT') status = result?.status === 412 ? 'stale' : 'failed';
     return this.record(p, status, fact.evidenceSummary, result, fact);
   }
 
   private async settle(p: ActionProposal, result: ExchangeResult, applied: boolean, reconciled = false) {
-    const evidenceSummary = applied ? '目标已确认执行。' :
-      result.status === 412 ? '目标拒绝了已过期的版本条件。' : '目标已拒绝请求。';
+    const confirmed = p.carrier === 'plan' ? '方案已获批准。' : '目标已确认执行。';
+    const rejected = result.status === 412 ? '目标拒绝了已过期的版本条件。' : '目标已拒绝请求。';
+    const evidenceSummary = applied ? confirmed : rejected;
+    const kind = applied ? 'RECONCILED_CONFIRMED' : 'RECONCILED_NO_EFFECT';
     let fact: Receipt;
     try {
       fact = await this.ledger.settleAttempt({ attemptId: p.id, outcome: applied ? 'CONFIRMED' : 'PROVEN_NO_EFFECT',
         appliedCount: applied ? 1 : 0, totalCount: 1, evidenceSummary,
         evidenceDigest: digest([p.effectId, result.status, result.exitCode, result.data]) },
-      reconciled ? { kind: applied ? 'RECONCILED_CONFIRMED' : 'RECONCILED_NO_EFFECT',
-        reasonCode: 'READ_BACK', detail: evidenceSummary } : undefined);
+      reconciled ? { kind, reasonCode: 'READ_BACK', detail: evidenceSummary } : undefined);
     } catch {
       // The settlement transaction may have committed before its acknowledgement was lost.
       const durable = await this.ledger.latestReceipt(p.id).catch(() => undefined);
@@ -647,6 +716,11 @@ export class RatchetGateway implements GatewayService {
 
   private unknown(p: ActionProposal, result?: ExchangeResult) {
     return this.record(p, 'unknown', '发送结果还未核实，只能按原编号查证。', result);
+  }
+
+  private async verifyGrant(grant: ReturnType<typeof grantFor>) {
+    const active = await this.ledger.getGrant(grant.grantId);
+    if (Object.entries(grant).some(([key, v]) => v !== active[key as keyof typeof grant])) throw Error('INVALID_GRANT');
   }
 
   async commit(id: string, grantId: string): Promise<ExecutionReceipt> {
@@ -668,8 +742,7 @@ export class RatchetGateway implements GatewayService {
         return this.record(p, 'stale', '先前准备已中断，未发送请求。');
       }
       if (expired(p)) return this.record(p, 'stale', '批准已过期，未发送请求。');
-      const active = await this.ledger.getGrant(grantId);
-      if (Object.entries(grant).some(([key, v]) => v !== active[key as keyof typeof grant])) throw Error('INVALID_GRANT');
+      await this.verifyGrant(grant);
       let repoAliases;
       try { repoAliases = await this.current(p); }
       catch { return this.record(p, 'stale', '授权或保护状态已变化，未发送请求。'); }
@@ -738,6 +811,17 @@ export class RatchetGateway implements GatewayService {
             (!!spec.matchPointer && !spec.statusPointer && !spec.failureValues);
           const negative = spec.failureValues?.some(v => equalValue(v, status)) ?? false;
           if (positive !== negative) applied = positive;
+        } else if (p.carrier === 'plan') {
+          // The local approval itself is the effect. Recover its evidence without issuing another grant.
+          if (!await this.seals.hasAsync(id + '.vote') || !await this.seals.hasAsync(id + '.thread'))
+            return this.unknown(p);
+          const vote = await this.seals.getAsync<ApprovalVote>(id + '.vote');
+          const thread = await this.seals.getAsync<ApprovalThread>(id + '.thread');
+          const grant = grantFor(p, thread, vote);
+          if (vote.policyRef || attempt.grantId !== grant.grantId) return this.unknown(p);
+          await this.verifyGrant(grant);
+          result = { status: 200, data: { approved: true } };
+          applied = true;
         } else {
           const service = this.service(p.serviceId, p.owner);
           if (service.kind === 'git' && p.frozenRequest.carrier === 'git') {

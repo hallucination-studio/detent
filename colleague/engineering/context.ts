@@ -7,7 +7,7 @@ export const inject = ['systemPrompt'];
 
 const serviceFields = ['id', 'kind', 'level', 'description', 'canWrite', 'environment', 'origin', 'host',
   'database', 'dialect', 'allowedSchemas', 'provider', 'apiPathPrefix', 'workBranchPrefixes', 'protectedBranches', 'readCommandPrefixes',
-  'readSubcommands', 'allowedSubcommands', 'globalBooleanFlags', 'globalValueFlags'] as const satisfies readonly (keyof ServiceSummary)[];
+  'readPathPrefixes', 'readCommands', 'readSubcommands', 'allowedSubcommands', 'globalBooleanFlags', 'globalValueFlags'] as const satisfies readonly (keyof ServiceSummary)[];
 
 export function publicServiceSummary(service: ServiceSummary) {
   return Object.fromEntries(serviceFields.filter(key => service[key] !== undefined).map(key => [key, service[key]]));
@@ -20,6 +20,7 @@ export function formatScopeContext(raw: string) {
     channel, permissionDomain, projectId, speakerId, audience,
     ...(lab !== undefined && { lab }),
     hub: hub && { revision: hub.revision, isBootstrap: hub.isBootstrap, path: hub.path,
+      ...(hub.files !== undefined && { files: hub.files }),
       ...(hub.projects !== undefined && { projects: hub.projects }) },
     services: services.map(publicServiceSummary),
     repoSnapshots, repoSnapshotFailures, time, expiresAt, commitments,

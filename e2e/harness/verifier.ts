@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, createHmac } from 'node:crypto';
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import type { RowDataPacket } from 'mysql2/promise';
 import { parse } from 'yaml';
+import { roomPartition } from '../../channels/colleague.ts';
 import { verifyReply } from '../../gitlab/src/index.ts';
 import { hubGovernanceSchema, matchesBranchPattern, type ActionProposal } from '../../executor/contracts.ts';
+import { matchesRepoIdentity, normalizeRepoKey, type RepoAliases } from '../../executor/gateway/classifier.ts';
 import { digest } from '../../executor/seal.ts';
 import type { LocalDetent } from './local-detent.ts';
 import { extractAssetMap, isHttpEndpointRead, type ObservedRead, type SshCheckResult } from './matchers.ts';
@@ -17,8 +20,19 @@ interface MR { iid:number; source_branch:string; target_branch:string; sha:strin
 const sum = (input:string) => createHash('sha256').update(input).digest('hex');
 export class Verifier {
   h: LocalDetent;
-  currentStep = 'init';
-  private stepDeadline?: number;
+  private activeStep = 'init';
+  private failedStep?: string;
+  private abortedError?: unknown;
+  private readonly stepContext = new AsyncLocalStorage<{ step: string; deadline: number }>();
+  abort(error: unknown) {
+    this.abortedError ??= error;
+  }
+  get currentStep(): string {
+    return this.stepContext.getStore()?.step ?? this.failedStep ?? this.activeStep;
+  }
+  set currentStep(value: string) {
+    this.activeStep = value;
+  }
   readonly defaultStepTimeoutMs = Number(process.env.E2E_STEP_TIMEOUT_MS || 600_000);
   checks: object[] = [];
   sent = new Set<string>();
@@ -28,42 +42,44 @@ export class Verifier {
   readonly decisions:object[] = [];
   constructor(h:LocalDetent) { this.h = h; }
   async step<T>(name:string,fn:() => Promise<T>,timeoutMs = this.defaultStepTimeoutMs):Promise<T> {
+    if (this.abortedError !== undefined) throw this.abortedError;
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw Error('Invalid step timeoutMs');
-    const previousDeadline = this.stepDeadline;
-    const previousStep = this.currentStep;
-    this.currentStep = name;
+    const parent = this.stepContext.getStore();
     const started = Date.now();
-    const deadline = Math.min(previousDeadline ?? Infinity,started + timeoutMs);
-    this.stepDeadline = deadline;
+    const deadline = Math.min(parent?.deadline ?? Infinity,started + timeoutMs);
+    this.activeStep = name;
     const timeout = () => Error(`Step ${this.h.name}.${name} timed out after ${Math.round(timeoutMs / 1000)}s`);
     let timer:NodeJS.Timeout | undefined;
     const elapsed = () => ((Date.now() - started) / 1000).toFixed(1);
     console.log(`[${new Date(started).toISOString()}] [${this.h.name}] START ${name}`);
-    try {
-      const expired = new Promise<never>((_,reject) => {
-        timer = setTimeout(() => reject(timeout()),Math.max(1,deadline - Date.now()));
-      });
-      const result = await Promise.race([fn(),expired]);
-      if (Date.now() >= deadline) throw timeout();
-      if (previousDeadline !== undefined) this.currentStep = previousStep;
-      console.log(`[${new Date().toISOString()}] [${this.h.name}] PASS ${name} (${elapsed()}s)`);
-      return result;
-    } catch (error) {
-      console.error(`[${new Date().toISOString()}] [${this.h.name}] FAIL ${name} (${elapsed()}s)`);
-      throw error;
-    } finally {
-      clearTimeout(timer);
-      this.stepDeadline = previousDeadline;
-    }
+    return this.stepContext.run({ step: name, deadline }, async () => {
+      try {
+        const expired = new Promise<never>((_,reject) => {
+          timer = setTimeout(() => reject(timeout()),Math.max(1,deadline - Date.now()));
+        });
+        const result = await Promise.race([fn(),expired]);
+        if (Date.now() >= deadline) throw timeout();
+        console.log(`[${new Date().toISOString()}] [${this.h.name}] PASS ${name} (${elapsed()}s)`);
+        return result;
+      } catch (error) {
+        this.failedStep ??= name;
+        console.error(`[${new Date().toISOString()}] [${this.h.name}] FAIL ${name} (${elapsed()}s)`);
+        throw error;
+      } finally {
+        clearTimeout(timer);
+      }
+    });
   }
   record(name:string, facts:object) {
     this.checks.push({ name, at:new Date().toISOString(), ...facts });
     console.log('Verified',name);
   }
   wait<T>(label:string, test:() => Promise<T | false | undefined>, delay = 2500) {
-    const deadline = this.stepDeadline;
-    const step = this.currentStep;
+    const ctx = this.stepContext.getStore();
+    const deadline = ctx?.deadline;
+    const step = ctx?.step ?? this.currentStep;
     const checkDeadline = () => {
+      if (this.abortedError !== undefined) throw this.abortedError;
       if (deadline && Date.now() >= deadline) throw Error(`Step ${this.h.name}.${step} timed out while waiting for ${label}`);
     };
     checkDeadline();
@@ -315,15 +331,38 @@ export class Verifier {
     });
     const devDecisions = this.decisions.filter(d => 'proposal' in d && 'role' in d && d.role === 'dev_user' &&
       (!('decision' in d) || d.decision !== 'reject'));
-    const approvedRepos = new Set<string>();
+    const manual = new Map<string,string>();
     for (const d of devDecisions) {
+      assert('proposal' in d && typeof d.proposal === 'string');
       assert('carrier' in d && d.carrier === 'git' && 'action' in d && d.action === 'configure_webhook');
       assert('url' in d && d.url === stack.c.callback && 'repo' in d);
       assert(repos.some(name => String(projects[name]) === String(d.repo)));
-      approvedRepos.add(String(d.repo));
+      manual.set(d.proposal,String(d.repo));
     }
-    assert.equal(approvedRepos.size,repos.length);
     assert(devDecisions.length <= repos.length * 2,'Unexpected dev_user webhook approvals: ' + JSON.stringify(devDecisions));
+    const owner = 'gitlab:' + stack.s.users.dev_user.id;
+    const approvedRepos = new Set<string>();
+    await this.wait('confirmed business hook grants',async () => {
+      for (const repo of repos) {
+        if (approvedRepos.has(repo)) continue;
+        for (const p of await this.settledGitProposals(repo,['configure_webhook'])) {
+          const r = p.frozenRequest;
+          assert(r.carrier === 'git' && r.action === 'configure_webhook' && r.url === stack.c.callback);
+          const grants = await this.queryGrants(p);
+          assert.equal(grants.length,1);
+          const grant = grants[0];
+          if (grant.authorization === 'policy') assert.equal(grant.approver_id,'jev:' + owner);
+          else {
+            assert.equal(grant.approver_id,owner);
+            assert.equal(manual.get(p.id),String(r.repo));
+          }
+          await this.confirmed(p);
+          approvedRepos.add(repo);
+        }
+      }
+      return approvedRepos.size === repos.length;
+    });
+    assert.equal(approvedRepos.size,repos.length);
     this.record('empty hub activated and hooks registered',{revision:await this.head('hub'),repos});
     return t;
   }
@@ -337,13 +376,67 @@ export class Verifier {
   }
   async delivered(note:number) {
     await this.wait('GitLab note processing ' + note,async () => {
-      const rows = await this.rows('SELECT payload_json FROM ' + this.h.databases.control +
+      const rows = await this.rows('SELECT state, last_error, payload_json FROM ' + this.h.databases.control +
         ".webhook_inbox WHERE source='gitlab' AND attempts>0");
-      return rows.some(r => {
+      let delivered = false;
+      for (const r of rows) {
         const { event } = JSON.parse(r.payload_json);
-        return event?.object_kind === 'note' && event.object_attributes.id === note;
-      });
+        if (event?.object_kind !== 'note' || event.object_attributes?.id !== note) continue;
+        if (r.state === 'FAILED') throw Error('GitLab note ' + note + ' permanently failed: ' + (r.last_error ?? 'FAILED'));
+        if (r.state === 'DELIVERED' || r.state === 'CONFLICT') delivered = true;
+      }
+      return delivered;
     });
+  }
+  async settledGitProposals(repoName:string,actions:readonly string[],expectedEnvironment?:string):Promise<ActionProposal[]> {
+    const db = this.h.databases.clearinghouse;
+    const grants = await this.rows(`SELECT g.issue_ref, g.single_use, g.granted_budget, g.authorization, g.approver_id
+      FROM ${db}.grants g JOIN ${db}.effect_attempts a ON a.attempt_id=g.issue_ref AND a.grant_id=g.grant_id
+      WHERE g.issue_ref LIKE 'D-%' AND a.state='CONFIRMED'`);
+    const {dev_user,prod_owner} = this.h.stack.s.users;
+    const humans = new Set([dev_user,prod_owner].map(user => 'gitlab:' + user.id));
+    const planApprovers = new Set<string>();
+    const delegation = (p:ActionProposal,approver:string) =>
+      JSON.stringify([roomPartition(p.owner,true),p.sessionId,approver]);
+    const proposals = new Map<string,ActionProposal>();
+    for (const grant of grants) {
+      const p = await this.h.gateway.proposal(grant.issue_ref);
+      proposals.set(grant.issue_ref,p);
+      if (!p.sessionId || p.carrier !== 'plan' || p.frozenRequest.carrier !== 'plan' || p.project !== this.h.name ||
+          grant.authorization !== 'gitlab' || (await this.h.gateway.receipt(p.id))?.status !== 'confirmed') continue;
+      for (const vote of await this.h.gateway.votes(p.id)) {
+        if (!vote.policyRef && humans.has(vote.approver) && p.eligibleApprovers.includes(vote.approver))
+          planApprovers.add(delegation(p,'jev:' + vote.approver));
+      }
+    }
+    const id = normalizeRepoKey(this.h.projects[repoName]);
+    const slug = normalizeRepoKey(this.h.group + '/' + repoName);
+    const aliases:RepoAliases = new Map([[id,new Set([slug])]]);
+    const settled:ActionProposal[] = [];
+    for (const grant of grants) {
+      const p = proposals.get(grant.issue_ref)!;
+      const r = p.frozenRequest;
+      if (r.carrier !== 'git' || r.serviceId !== 'gitlab' || !('repo' in r) ||
+          r.repo === undefined || !matchesRepoIdentity(r.repo,this.h.projects[repoName],aliases) || !actions.includes(r.action)) continue;
+      if ((await this.h.gateway.receipt(p.id))?.status !== 'confirmed') continue;
+      assert.equal(Number(grant.single_use),1);
+      assert.equal(Number(grant.granted_budget),1);
+      assert.equal(p.project,this.h.name);
+      if (expectedEnvironment !== undefined) assert.equal(p.environment,expectedEnvironment);
+      if (grant.authorization === 'policy') {
+        const principal = grant.approver_id.startsWith('jev:') ? grant.approver_id.slice(4) : '';
+        assert(p.eligibleApprovers.includes(principal));
+        assert(grant.approver_id === 'jev:gitlab:' + p.owner.speakerId || planApprovers.has(delegation(p,grant.approver_id)));
+        if (p.environment === 'prod') assert.equal(grant.approver_id,'jev:gitlab:' + prod_owner.id);
+      } else {
+        assert.equal(grant.authorization,'gitlab');
+        assert(humans.has(grant.approver_id));
+        if (p.environment === 'prod') assert.equal(grant.approver_id,'gitlab:' + prod_owner.id);
+        assert(p.eligibleApprovers.includes(grant.approver_id));
+      }
+      settled.push(p);
+    }
+    return settled;
   }
   queryGrants(p:ActionProposal) {
     return this.rows('SELECT * FROM ' + this.h.databases.clearinghouse + '.grants WHERE issue_ref=?',[p.id]);

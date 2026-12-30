@@ -1,10 +1,13 @@
 import { expect, it, vi } from 'vitest';
 import type { ActionProposal, ApprovalThread, ExecutionReceipt, GatewayService } from '../../executor/contracts.ts';
 import type { RelayStore } from '../../executor/relay/store.ts';
+import type { MysqlWebhookInbox } from '../../executor/relay/control-plane.ts';
 import { assemble, parseDecisionBatch, verifyReply, type GitLabClient, type Note, type OutboundPart } from '../../gitlab/src/index.ts';
 import { settleProposalAndContinue, settleRejectionAndContinue, settleBatchAndContinue, type SettlementItem } from '../engine.ts';
 import { deliveries, gitlabApprovalVerifier, gitlabAuthority } from '../gitlab/delivery.ts';
-import { owner, proposal, receipt, scratch } from './fixtures.ts';
+import { Colleague } from '../colleague.ts';
+import { webhook } from '../gitlab/index.ts';
+import { owner, proposal, receipt, scratch, using } from './fixtures.ts';
 
 vi.mock('../../executor/cards.ts', async () => {
   const { outbound } = await import('../../gitlab/src/index.ts');
@@ -89,6 +92,41 @@ it('publishes a signed preview, binds its real discussion and commits once befor
   expect(f.reconcile).not.toHaveBeenCalled();
   expect(f.commit).toHaveBeenCalledExactlyOnceWith(f.p.id, 'single-use');
 });
+
+it.each(['STALE_PROTECTION_EPOCH', 'PROTECTION_HELD'])(
+  'seals one signed hold notice and marks %s as a permanent inbox conflict', async code => {
+    const f = setup();
+    await f.preview();
+    const approval = f.note('同意 ' + f.p.id);
+    f.authorizeVote.mockRejectedValue(Error(code));
+    const client = f.settings.client;
+    client.checkSpeakerAccess = vi.fn(async () => true);
+    client.getNote = vi.fn(async () => approval);
+    client.replyDiscussion = vi.fn(async (_project, _topic, thread, body) => {
+      expect(thread).toBe('abc');
+      const note = f.note(assemble(body));
+      note.author = { id: f.settings.botId };
+      return note;
+    });
+    const event = { object_kind: 'note', project: { id: 1 }, user: approval.author, issue: { iid: 2 },
+      object_attributes: { id: approval.id, noteable_type: 'Issue', type: 'DiscussionNote', discussion_id: 'abc' } };
+    const inbox = { claimNext: vi.fn().mockResolvedValueOnce({ eventKey: 'vote', payload: { kind: 'gitlab', event } }),
+      markDone: vi.fn(), markFailed: vi.fn() };
+    const brain = using(new Colleague({ apiKey: 'unused' }, f.gateway));
+    const handler = using(webhook({ ...f.settings, brain, secret: 'hook', inbox: inbox as unknown as MysqlWebhookInbox }));
+    expect(await handler.drainInbox()).toBe(1);
+    expect(inbox.markDone).toHaveBeenCalledExactlyOnceWith('vote', expect.any(String), true);
+    expect(inbox.markFailed).not.toHaveBeenCalled();
+    expect(f.authorizeVote).toHaveBeenCalledOnce();
+    expect(client.replyDiscussion).toHaveBeenCalledOnce();
+    const notice = f.notes.at(-1)!.body;
+    expect(notice).toContain('PROTECTION_HELD');
+    expect(verifyReply(notice, f.settings.signingKey)).toMatchObject({ phase: 'sealed', status: 'blocked' });
+    await expect(f.delivery.reply(f.p.id, 'approve', f.room, approval.id, f.check)).rejects.toThrow(code);
+    expect(client.replyDiscussion).toHaveBeenCalledOnce();
+    expect(f.commit).not.toHaveBeenCalled();
+    expect(f.enqueueWakeup).not.toHaveBeenCalled();
+  });
 
 it('keeps the original approval thread pending through preview retries and a partial vote', async () => {
   const f = setup();

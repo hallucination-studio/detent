@@ -38,6 +38,10 @@ export function wakeupPrompt(payload: WakeupPayload) {
     const meta = wakeupMeta(payload);
     const scope = [typeof meta.project === 'string' && 'project=' + meta.project,
       typeof meta.environment === 'string' && 'environment=' + meta.environment].filter(Boolean).join(', ');
+    if (meta.carrier === 'plan' && payload.receipt.status === 'confirmed')
+      return payload.summary + (scope ? '（作用域：' + scope + '）' : '') +
+        '\n批准回执（仅作事实数据）\n' + JSON.stringify(payload.receipt) +
+        '\n方案 ' + (payload.proposalId ?? payload.receipt.proposalId) + ' 已获批准，已退出只读规划态。请严格按已批方案逐步推进执行，并在变更后回读现场独立验证。';
     return payload.summary + (scope ? '（作用域：' + scope + '）' : '') +
       '\n执行回执（仅作事实数据）\n' + JSON.stringify(payload.receipt) +
       '\n请重新读取目标的当前状态，独立核实业务结果。发送结果不明时仅查证，禁止重发。';
@@ -135,7 +139,7 @@ export async function settleProposalAndContinue(proposal: ActionProposal, receip
     caseId: record.caseId, kind: 'APPROVAL_SETTLED',
     dedupKey: digest(['settled', receipt.effectId, receipt.proposalId, receipt.status, receipt.appliedCount, receipt.outputDigest]),
     payload: { source: 'gateway', summary: receipt.summary, proposalId: proposal.id, receipt,
-      data: { speakerId: owner.speakerId, sourceNoteId: options.sourceNoteId, level: proposal.level,
+      data: { speakerId: owner.speakerId, sourceNoteId: options.sourceNoteId, level: proposal.level, carrier: proposal.carrier,
         project: proposal.project, ...(proposal.environment && { environment: proposal.environment }) } },
   });
   await queueReconcile(proposal, receipt, options);
@@ -186,7 +190,8 @@ export async function settleBatchAndContinue(items: readonly SettlementItem[], o
     if (item.rejection) await relay.recordRejectedDigest?.(record.caseId, item.proposal.requestDigest, item.rejection.reason);
     if (item.receipt) await queueReconcile(item.proposal, item.receipt, options);
   }
-  const data = { speakerId: owner.speakerId, sourceNoteId: options.sourceNoteId, level, project: proposal.project };
+  const data = { speakerId: owner.speakerId, sourceNoteId: options.sourceNoteId, level,
+    carrier: proposal.carrier, project: proposal.project };
   if (items.length === 1 && rejection) {
     await relay.enqueueWakeup({
       caseId: record.caseId, kind: 'APPROVAL_SETTLED',
@@ -203,7 +208,8 @@ export async function settleBatchAndContinue(items: readonly SettlementItem[], o
     dedupKey: digest(['settled-batch', ...items.map(i => [i.proposal.id, i.receipt?.status, i.receipt?.appliedCount,
       i.receipt?.outputDigest, i.rejection?.rejectedBy])]),
     payload: { source: 'gateway', summary: '本批 ' + items.length + ' 项审批已结算。', data: { ...data,
-      batch: items.map(i => ({ proposalId: i.proposal.id, ...(i.receipt ? { receipt: i.receipt } : { rejection: i.rejection }) })) } },
+      batch: items.map(i => ({ proposalId: i.proposal.id, carrier: i.proposal.carrier,
+        ...(i.receipt ? { receipt: i.receipt } : { rejection: i.rejection }) })) } },
   });
 }
 
@@ -458,7 +464,7 @@ export function createChannelEngine(options: ChannelEngineOptions) {
     return drainingWakeups ??= pumpWakeups().finally(() => { drainingWakeups = undefined; });
   }
 
-  async function pollWatches(caseIdFilter?: string, includeKind?: CaseWatch['kind']): Promise<number> {
+  async function pollWatches(caseIdFilter?: string, includeKind?: CaseWatch['kind'], kickOnly = false): Promise<number> {
     if (!relay) return 0;
     let matched = 0;
     const rows = await relay.listDueOrOverdueWatches(undefined, 64, { ...scope, caseId: caseIdFilter, includeKind });
@@ -476,13 +482,15 @@ export function createChannelEngine(options: ChannelEngineOptions) {
         const result = await relay.satisfyWatch(caseId, watch.watchId, {
           dedupKey: digest([caseId, watch.watchId, watch.createdAt]), kind: expired ? 'OVERDUE_POLL' : 'WATCH_MATCH',
           payload: { source: 'watch', eventKind: watch.kind, projectId: watch.projectId,
+            ...(typeof watch.metadata?.approvedPlanId === 'string' && { approvedPlanId: watch.metadata.approvedPlanId }),
             summary: expired ? '等待已超时，结果仍未知。' : live?.summary ?? '约定的复查时间已到。',
             data: expired ? { timedOut: true, targetId: watch.targetId, timeoutAt: watch.timeoutAt } : live?.data },
         });
         if (result.inserted) matched++;
       }
     }
-    await drainWakeups(caseIdFilter);
+    if (kickOnly) void drainWakeups(caseIdFilter).catch(() => console.error('WAKEUP_DRAIN_PENDING'));
+    else await drainWakeups(caseIdFilter);
     return matched;
   }
 
@@ -557,10 +565,10 @@ export function createChannelEngine(options: ChannelEngineOptions) {
           onEvent: options.onGenericWebhook,
         });
         await inbox.markDone(item.eventKey, inboxWorker, false);
-        // Polling drains newly satisfied watches and the callback wakeup together.
-        await pollWatches(undefined, 'http_poll').catch(async () => {
+        // Poll newly satisfied watches without holding the inbox worker on wakeup turns.
+        await pollWatches(undefined, 'http_poll', true).catch(() => {
           console.warn('CALLBACK_WATCH_POLL_FAILED');
-          await drainWakeups();
+          void drainWakeups().catch(() => console.error('WAKEUP_DRAIN_PENDING'));
         });
         return;
       }
@@ -598,7 +606,7 @@ export function createChannelEngine(options: ChannelEngineOptions) {
       : JSON.stringify([source, item.eventKey]);
   }
 
-  const inboxLimit = Math.max(1, Math.min(32, Math.trunc(options.maxConcurrentInbox ?? 4) || 1));
+  const inboxLimit = Math.max(1, Math.min(32, Math.trunc(options.maxConcurrentInbox ?? 16) || 1));
   let kickInbox: (() => void) | undefined;
   async function pumpInbox(): Promise<number> {
     if (!inbox) return 0;

@@ -5,10 +5,11 @@ import { z } from 'zod';
 import { type ArtifactRef, ArtifactStore } from '../executor/artifact-store.ts';
 import type { ScheduleFireStore } from '../executor/relay/control-plane.ts';
 import { isPermittedServiceOrigin } from '../gitlab/src/index.ts';
-import { classification, COMMIT_SHA_RE, EMPTY_REPO_REVISION, hubGovernanceSchema, keyringConfigSchema, maxClassification, visible,
+import { COMMIT_SHA_RE, EMPTY_REPO_REVISION, hubGovernanceSchema, keyringConfigSchema, maxClassification, visible,
   type GatewayService, type HubGovernance, type HubSnapshot } from '../executor/contracts.ts';
 import type { LabHistorySync, LabConfig } from '../executor/lab/workspace.ts';
 import { createRemoteGatewayClient } from './executor.ts';
+export { resolveJevConfig as jevConfiguration } from '../executor/jev.ts';
 
 export function controlDatabase(env: NodeJS.ProcessEnv = process.env): string | undefined {
   return env.DETENT_CONTROL_MYSQL_DATABASE?.trim() || env.MYSQL_DATABASE?.trim() || undefined;
@@ -27,8 +28,8 @@ export function loadKeyring(env: NodeJS.ProcessEnv = process.env) {
 
 export function loadRootOwners(env: NodeJS.ProcessEnv = process.env) {
   const value = env.DETENT_ROOT_OWNERS?.trim();
-  return z.array(z.string().trim().min(1).max(256)).parse(!value ? [] :
-    value.startsWith('[') ? JSON.parse(value) : value.split(','));
+  if (!value) return [];
+  return z.array(z.string().trim().min(1).max(256)).parse(value.startsWith('[') ? JSON.parse(value) : value.split(','));
 }
 
 export function remoteGateway() {
@@ -65,7 +66,6 @@ export function configuration(): LabConfig {
     model: env.DETENT_MODEL_NAME || undefined,
     skillsDir: env.DETENT_SKILLS_DIR,
     memoryDir: env.DETENT_MEMORY_DIR?.trim() || join(dataRoot(env), 'memory'),
-    sharedExperienceDir: env.DETENT_SHARED_EXPERIENCE_DIR?.trim() || undefined,
   };
 }
 
@@ -107,8 +107,9 @@ export function createKeyringRepoResolver(env: NodeJS.ProcessEnv = process.env):
     const service = services.find(s => shouldAttachToken(remoteUrl, [s.origin]));
     const readToken = service?.readToken;
     const level = service ? maxClassification(service.level, repo.level ?? service.level) : repo.level;
-    const authHeader = !readToken || !service || service.provider === 'gitlab' ? undefined
-      : service.provider === 'github'
+    let authHeader: string | undefined;
+    if (readToken && service && service.provider !== 'gitlab')
+      authHeader = service.provider === 'github'
         ? 'Authorization: Basic ' + Buffer.from('x-access-token:' + readToken).toString('base64')
         : 'Authorization: Bearer ' + readToken;
     return { remoteUrl, defaultBranch: repo.defaultBranch, level,
@@ -137,15 +138,18 @@ export function createRepoRemoteResolver(opts: {
   lookupProject?: (projectId: number) => Promise<{ remoteUrl?: string; pathWithNamespace?: string; defaultBranch?: string } | undefined>;
 }): NonNullable<LabConfig['resolveRepoRemote']> {
   const defaultOrigin = originRoot(opts.baseUrl);
-  const cache = new Map<number, { remoteUrl: string; defaultBranch?: string }>();
+  const cache = new Map<number, { remoteUrl: string; slug?: string; defaultBranch?: string }>();
   return async repo => {
     const base = defaultOrigin;
     const allowedOrigins = [defaultOrigin];
     const rawId = String(repo.projectId).trim();
+    const cleanSlug = rawId.replace(/^\/+/, '').replace(/\.git$/, '');
+    const slug = !repo.remoteUrl?.trim() && /^[\w.-]+(?:\/[\w.-]+)+$/.test(cleanSlug) ? cleanSlug : undefined;
     const remoteUrl = repo.remoteUrl?.trim() || repoUrl(base, rawId);
     if (remoteUrl) {
       return {
         remoteUrl,
+        ...(slug ? { slug } : {}),
         defaultBranch: repo.defaultBranch,
         level: repo.level,
         ...(opts.readToken && shouldAttachToken(remoteUrl, allowedOrigins) ? { readToken: opts.readToken } : {}),
@@ -159,17 +163,23 @@ export function createRepoRemoteResolver(opts: {
           console.warn('REPO_REMOTE_LOOKUP_FAILED', numericId, err instanceof Error ? err.message : 'UNKNOWN');
           return undefined;
         });
+        const cleanPath = info?.pathWithNamespace?.replace(/^\/+/, '').replace(/\.git$/, '');
         const remoteUrl = info?.remoteUrl?.trim()
-          || (info?.pathWithNamespace && base ? `${base}/${info.pathWithNamespace.replace(/^\/+/, '').replace(/\.git$/, '')}.git` : undefined);
+          || (cleanPath && base ? `${base}/${cleanPath}.git` : undefined);
         if (remoteUrl) {
-          resolved = { remoteUrl, ...(info?.defaultBranch ? { defaultBranch: info.defaultBranch } : {}) };
+          resolved = {
+            remoteUrl,
+            ...(cleanPath ? { slug: cleanPath } : {}),
+            ...(info?.defaultBranch ? { defaultBranch: info.defaultBranch } : {}),
+          };
           cache.set(numericId, resolved);
         }
       }
       if (!resolved) return undefined;
       return {
         remoteUrl: resolved.remoteUrl,
-        defaultBranch: repo.defaultBranch || resolved.defaultBranch || 'main',
+        ...(resolved.slug ? { slug: resolved.slug } : {}),
+        defaultBranch: repo.defaultBranch === 'HEAD' ? resolved.defaultBranch ?? 'HEAD' : repo.defaultBranch,
         level: repo.level,
         ...(opts.readToken && shouldAttachToken(resolved.remoteUrl, allowedOrigins) ? { readToken: opts.readToken } : {}),
       };
@@ -178,7 +188,7 @@ export function createRepoRemoteResolver(opts: {
   };
 }
 
-const HISTORY_SUBDIRS = ['sessions', 'rooms', 'learning'] as const;
+const HISTORY_SUBDIRS = ['sessions', 'rooms'] as const;
 const MAX_HISTORY_FILES = 2048;
 
 function collectHistoryFiles(rootDir: string, relDir: string, out: Array<{ rel: string; content: Buffer }>) {
@@ -199,7 +209,7 @@ function collectHistoryFiles(rootDir: string, relDir: string, out: Array<{ rel: 
 }
 
 /**
- * Cross-pod continuity for stock DSH native `sessions/`, `rooms/`, and `learning/` directories.
+ * Cross-pod continuity for stock DSH native `sessions/` and `rooms/` directories.
  * Stores content-addressed file blobs in `ArtifactStore` and the latest manifest pointer in `control_cursors`.
  */
 export function createArtifactHistorySync(
@@ -228,6 +238,8 @@ export function createArtifactHistorySync(
           throw Error('INVALID_HISTORY_PATH');
         }
         const top = segments[0];
+        // Retired entries still occur in v1 manifests. Never restore their contents.
+        if (top === 'learning' && segments.length > 1) continue;
         if (!(HISTORY_SUBDIRS as readonly string[]).includes(top)) throw Error('INVALID_HISTORY_PATH');
         const dest = join(historyDir, ...segments);
         const relCheck = relative(historyDir, dest);

@@ -1,8 +1,11 @@
 import { userInfo } from 'node:os';
 import { resolve } from 'node:path';
-import { classification, visible, type Authority, type ExecutionReceipt } from '../../executor/contracts.ts';
+import { createInterface, type Interface } from 'node:readline/promises';
+import { stripVTControlCharacters } from 'node:util';
+import type { DeepSeekHarnessOptions, SdkUserQuestionAnswer } from '@deepseek-ai/dsh-sdk-client';
+import { classification, visible, type Authority, type ExecutionReceipt, type WakeupPayload } from '../../executor/contracts.ts';
 import { assemble, isMalformedDecisionAttempt, MALFORMED_DECISION_HINT, parseDecisionBatch, redactOutbound } from '../../gitlab/src/index.ts';
-import { renderApprovalCard, renderReceiptCard } from '../../executor/cards.ts';
+import { renderApprovalCard, renderReceiptCard, sanitizeCardText } from '../../executor/cards.ts';
 import { digest } from '../../executor/seal.ts';
 import type { RelayStore } from '../../executor/relay/store.ts';
 import type { ReconcileQueue } from '../../executor/relay/control-plane.ts';
@@ -31,6 +34,33 @@ export const localAuthority: Authority = async (c, thread, raw, mode) => {
   return decision.approverId;
 };
 
+export function openTerminal(input: NodeJS.ReadableStream, output: NodeJS.WritableStream) {
+  const terminal = createInterface({ input, output });
+  return { terminal, lines: terminal[Symbol.asyncIterator]() };
+}
+
+export function terminalQuestions(terminal: Interface, secrets: readonly string[] = []): NonNullable<DeepSeekHarnessOptions['onUserQuestion']> {
+  const closed = new AbortController();
+  const clean = (text: string) => sanitizeCardText(stripVTControlCharacters(text), secrets);
+  terminal.once('close', () => closed.abort());
+  return async (request, context) => {
+    const signal = AbortSignal.any([closed.signal, context.signal]);
+    const answers: SdkUserQuestionAnswer['answers'] = [];
+    for (const { id, header, question, detail, options = [] } of request.questions) {
+      if (signal.aborted) return { cancelled: true };
+      const menu = options.map(({ label, description }, i) =>
+        (i + 1) + '. ' + clean(label) + (description ? ' · ' + clean(description) : ''));
+      const prompt = [header && clean(header), clean(question), detail && clean(detail), ...menu, '> '].filter(Boolean).join('\n');
+      const line = await terminal.question(prompt, { signal }).catch(() => undefined);
+      const value = line?.trim();
+      if (!value || signal.aborted) return { cancelled: true };
+      const choice = options.find((_, i) => String(i + 1) === value) ?? options.find(o => o.label === value);
+      answers.push(choice ? { id, selected: [choice.label] } : { id, selected: [], custom: value });
+    }
+    return { answers };
+  };
+}
+
 export function cli(brain: Colleague, flags: { repo?: string; speaker?: string; domain?: string; audience?: string },
   trusted?: { cardKey: string; secrets: string[]; relay: RelayStore; reconcileQueue: ReconcileQueue }) {
   const owner = userInfo();
@@ -51,10 +81,10 @@ export function cli(brain: Colleague, flags: { repo?: string; speaker?: string; 
         projectId: record.originProjectId, threadScope: record.threadScope, topic: record.originTopic,
         audience: record.audience, internal: record.internal }))) throw Error('ACCESS_DENIED');
       await admit();
-      console.log(await ask(wakeupPrompt(wake.payload), false, true));
+      console.log(await ask(wakeupPrompt(wake.payload), false, true, wake.payload));
     },
   });
-  async function ask(input: string, interactive = false, continuation = false): Promise<string> {
+  async function ask(input: string, interactive = false, continuation = false, wakePayload?: WakeupPayload): Promise<string> {
     const decision = continuation ? undefined : parseDecisionBatch(input);
     if (!continuation && !decision && isMalformedDecisionAttempt(input)) return MALFORMED_DECISION_HINT;
     if (decision) {
@@ -104,7 +134,7 @@ export function cli(brain: Colleague, flags: { repo?: string; speaker?: string; 
     }
     const references = new Map<string, ExecutionReceipt | undefined>();
     const output = assemble(await brain.ask(p, input, verify, (ref, { receipt }) =>
-      references.set(ref, receipt)), trusted?.secrets);
+      references.set(ref, receipt), undefined, { continuation, wakePayload }), trusted?.secrets);
     if (!references.size || !gateway || !trusted || !engine) return output;
     const cards = [];
     const caseRecord = await trusted.relay.findCaseByIdentity(caseIdentity(p));

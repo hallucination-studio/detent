@@ -1,93 +1,39 @@
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, readFileSync, realpathSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { Agent, createServer, request } from 'node:http';
+import type { Socket } from 'node:net';
+import { duplexPair } from 'node:stream';
+import { text } from 'node:stream/consumers';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DeepSeekHarness } from '@deepseek-ai/dsh-sdk-client';
-import { validateJsonSchemaValue, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools';
+import { assertSupportedJsonSchema, validateJsonSchemaValue, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { expect, it, vi, type TestContext } from 'vitest';
-import { apply as gateway, DETENT_GATEWAY_TOOL_NAMES } from '../engineering/gateway.ts';
+import { parseDocument } from 'yaml';
+import { apply as completion } from '../engineering/completion.ts';
+import { apply as gateway, COLLEAGUE_GATEWAY_TOOL_NAMES, DETENT_GATEWAY_TOOL_NAMES } from '../engineering/gateway.ts';
 import { gatewayActionRequestSchema, gatewayCallMetaSchema, watchSpecSchema } from '../../executor/contracts.ts';
-import { evidenceCommands, invokesDetentCli, Review } from '../engineering/completion.ts';
-import { Experiences, tokenizeExperienceText } from '../engineering/learning.ts';
-import { installProfile } from '../profile.ts';
+import { assertProfileExcludesForbiddenPlugins, installProfile } from '../profile.ts';
 import { isSafeSkillRelPath, stageHubSkills } from '../../executor/lab/skills.ts';
 
-it('uses shell syntax to separate assertions from browsing, redirect bodies and arguments', () => {
-  for (const command of ["cat <<'EOF'\nnpm test\nEOF", '(cd sub && git status)', 'git diff', '/bin/git "branch"',
-    'grep test README', 'rg PASS out.log', "echo 'npm test; detent status'", 'mkdir sub && sleep 1', 'npm test && ('])
-    expect(evidenceCommands(command), command).toEqual([]);
-  for (const command of ['(cd sub && npm test)', 'diff expected actual', 'git diff --exit-code', 'git diff --check',
-    "git diff '--quiet'", 'rg -q PASS out.log', 'grep --count PASS out.log', 'cat a | grep b',
-    'if true; then { npm test; }; fi', 'for f in a; do diff a "$f"; done'])
-    expect(evidenceCommands(command), command).not.toHaveLength(0);
-  expect(invokesDetentCli(undefined)).toBe(true);
-  expect(invokesDetentCli("cat <<'EOF'\ndetent status\nEOF")).toBe(false);
-  expect(invokesDetentCli("echo 'detent status'")).toBe(false);
-  expect(invokesDetentCli("(cd dir && '/bin/detent' status) | jq .")).toBe(true);
-});
-
-it('recognizes wrapped executables without treating lookups, option values or browsing as verification', () => {
-  for (const command of ['env detent status D-1234ABCD', 'command -p detent http svc GET /',
-    'env -i -u VAR KEY=VAL /bin/detent status', 'nice -n 5 nohup env -- KEY=VAL detent status',
-    'time detent status', '/usr/bin/time -f "%e" detent status'])
-    expect(invokesDetentCli(command), command).toBe(true);
-  for (const command of ['command -v detent', 'env -u detent cat receipt.json', 'env PATH=detent git status',
-    'nice -n 5 nohup echo detent', 'command -p git diff']) {
-    expect(invokesDetentCli(command), command).toBe(false);
-    expect(evidenceCommands(command), command).toEqual([]);
-  }
-  expect(evidenceCommands('env -i nice -n 1 git diff --check')).toHaveLength(1);
-});
-
-it('segments non-ASCII words beyond CJK', () => {
-  expect(tokenizeExperienceText('Ошибка café Δοκιμή مشكلة')).toEqual(
-    expect.arrayContaining(['ошибка', 'café', 'δοκιμή', 'مشكلة']));
-});
-
-it('retrieves CJK compounds without falling back to unrelated recent notes', () => {
-  const root = mkdtempSync(join(tmpdir(), 'detent-cjk-'));
-  try {
-    const store = new Experiences(root);
-    const basis = { session: 's', source: 'bash', callId: 'c', at: new Date().toISOString() };
-    const fields = { scope: 'ops', discriminatingChecks: ['检查'], counterexamples: ['对照'] };
-    store.record({ ...fields, id: 'download', title: '大文件下载超时与网关缓冲检查', pattern: '排查代理限制' }, basis);
-    store.record({ ...fields, id: 'dns', title: '域名解析异常', pattern: '检查缓存' }, basis);
-    store.record({ ...fields, id: 'connection', title: 'Ошибка соединения', pattern: 'таймаут' }, basis);
-    expect(store.search('ошибка', () => true).map(n => n.id)).toEqual(['connection']);
-    const query = '昨晚发版后大文件又下载不了了';
-    expect(store.search(query, () => true).map(n => n.id)).toEqual(['download']);
-    const text = store.context(Date.now(), query, { fallbackRecent: false });
-    expect(text).toContain('大文件下载超时与网关缓冲检查');
-    expect(text).not.toContain('域名解析异常');
-    expect(tokenizeExperienceText('Order_API order_api')).toEqual(['order_api', 'order', 'api']);
-    expect(tokenizeExperienceText('停采和发版账本')).toEqual(expect.arrayContaining(['停采', '发版', '账本']));
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
-
-it('ignores all pre-edit shell results, including failed reproductions and tool errors', () => {
-  const review = new Review();
-  for (const command of ['set -e', 'mkdir /tmp', 'node repro.js', 'git diff --quiet', 'grep test README']) {
-    review.record('bash', { command }, { exitCode: 1 }, '');
-    review.record('bash', { command }, {}, '', true);
-  }
-  review.record('bash', { command: 'npm test' }, { exitCode: 0 }, '');
-  expect(review.next()).toBeUndefined();
-});
-
-it.each(['write', 'edit', 'apply_patch', 'str_replace_editor'])('requires a non-trivial success after %s', name => {
-  const review = new Review();
-  review.record(name, {}, {}, '');
-  for (const command of ['ls', 'git show HEAD:tests/template.yaml'])
-    review.record('bash', { command }, { exitCode: 0 }, '');
-  review.record('bash', { command: 'node repro.js' }, { exitCode: 1 }, '');
-  review.record('bash', { command: 'npm test' }, { exitCode: 0 }, '', true);
-  review.record('bash', { command: 'npm test' }, {}, '');
-  expect(review.next()).toContain('最后一次修改后尚未验证');
-
-  review.record('bash', { command: 'node example.mjs' }, { exitCode: 0 }, '');
-  expect(review.next()).toBeUndefined();
+it('selects only the PTC registry while keeping forbidden plugins disabled', () => {
+  const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8');
+  assertProfileExcludesForbiddenPlugins(patch);
+  const overrides: { id?: string; disabled?: boolean }[] = parseDocument(patch).toJS();
+  expect(overrides).toEqual(expect.arrayContaining([
+    { id: 'fs-observation-policy', disabled: false },
+    { id: 'agent-team', disabled: true },
+    { id: 'tool-agent-team', disabled: true },
+    { id: 'spill-policy', config: { maxInlineTokens: 12500 } },
+    { id: 'session-query-sqlite', config: { path: ':memory:', openAt: 'first-search' } },
+    { id: 'session-persistence-jsonl', config: expect.objectContaining({ compression: 'none' }) },
+  ]));
+  expect(patch).not.toContain('tool-ask-user');
+  expect(overrides.filter(row => row.id?.startsWith('tool-registry-'))).toEqual([
+    { id: 'tool-registry-native', disabled: true },
+    { id: 'tool-registry-ptc', disabled: false },
+  ]);
 });
 
 it('boots the installed profile in the stock SDK without credentials or network', async () => {
@@ -100,64 +46,19 @@ it('boots the installed profile in the stock SDK without credentials or network'
   try {
     const profile = installProfile(home, join(home, 'plugins'));
     const patch = readFileSync(join(profile, 'cordis.patch.yml'), 'utf8');
+    expect(JSON.parse(readFileSync(join(profile, 'package.json'), 'utf8')).dsh.profile.bundles).toEqual(['@deepseek-ai/dsh-base']);
     expect(patch).not.toContain('DEEPSEEK_API_KEY');
     expect(patch).toMatch(/^- id: permission\n  disabled: true$/m);
     expect([...patch.matchAll(/- id: (colleague-[\w-]+)/g)].map(match => match[1])).toEqual([
-      'colleague-soul', 'colleague-context', 'colleague-gateway', 'colleague-completion', 'colleague-learning',
+      'colleague-soul', 'colleague-context', 'colleague-gateway', 'colleague-completion',
     ]);
     await harness.start();
   } finally { await harness.close(); rmSync(home, { recursive: true, force: true }); }
 });
 
-it.each(['helm lint .', 'helm template demo .', 'ansible-playbook --syntax-check site.yml',
-  'terraform validate', 'kubectl apply --dry-run=client -f service.yml'])('accepts successful verification with %s', command => {
-  const review = new Review();
-  review.record('write', {}, {}, '');
-  review.record('bash', { command }, { exitCode: 0 }, '');
-  expect(review.next()).toBeUndefined();
-  review.record('edit', {}, {}, '');
-  review.record('bash', { command: 'git show HEAD:tests/template.yaml' }, { exitCode: 0 }, '');
-  expect(review.next()).toContain('修改');
-});
-
-it('ranks relevant shared experiences and stages nested hub skill files', () => {
-  const root = mkdtempSync(join(tmpdir(), 'detent-exp-'));
+it('stages nested hub skill files', () => {
+  const root = mkdtempSync(join(tmpdir(), 'detent-skills-'));
   try {
-    const personal = new Experiences(join(root, 'personal'));
-    const teamWrite = new Experiences(join(root, 'team'));
-    const at = new Date().toISOString();
-    personal.record({
-      id: 'dns-flap', title: 'DNS flap', pattern: 'Check CoreDNS reload', scope: 'net',
-      discriminatingChecks: ['dig'], counterexamples: ['pod OOM'],
-    }, { session: 's1', source: 'bash', callId: 'c1', at });
-    teamWrite.record({
-      id: 'helm-values', title: 'Helm values drift', pattern: 'Compare helm template against live', scope: 'deploy',
-      discriminatingChecks: ['helm template'], counterexamples: ['chart missing'],
-    }, { session: 's2', source: 'bash', callId: 'c2', at });
-    const teamReadOnly = new Experiences(join(root, 'team'), { readOnly: true });
-    expect(() => teamReadOnly.record({
-      id: 'blocked', title: 'Blocked', pattern: 'no', scope: 'deploy',
-      discriminatingChecks: ['x'], counterexamples: ['y'],
-    }, { session: 's3', source: 'bash', callId: 'c3', at })).toThrow('READ_ONLY_STORE');
-    const ctx = personal.context(Date.now(), 'helm template drift', { sharedStore: teamReadOnly, fallbackRecent: false });
-    expect(ctx).toContain('helm-values');
-    expect(ctx).toContain('"origin":"team"');
-    expect(ctx).not.toContain('dns-flap');
-    personal.record({
-      id: 'cafe-note', title: 'Cafeteria menu', pattern: 'Check cafeteria hours', scope: 'net',
-      discriminatingChecks: ['curl'], counterexamples: ['weekend'],
-    }, { session: 's4', source: 'bash', callId: 'c4', at });
-    expect(personal.context(Date.now(), 'café', { fallbackRecent: false })).not.toContain('cafe-note');
-
-    const maskedPipeReview = new Review();
-    maskedPipeReview.record('edit', {}, {}, '');
-    maskedPipeReview.record('bash', { command: 'grep -F missing out.log | cat' }, { exitCode: 0 }, '');
-    expect(maskedPipeReview.next()).toContain('尚未验证');
-
-    const bashSubReview = new Review();
-    bashSubReview.record('bash', { command: "bash -lc 'detent http svc POST /change | jq .outcome'" }, { exitCode: 0 }, 'executed');
-    expect(bashSubReview.sawDetentCommand).toBe(true);
-
     const dest = join(root, 'skills');
     expect(isSafeSkillRelPath('templates/release.md')).toBe(true);
     expect(isSafeSkillRelPath('../escape.md')).toBe(false);
@@ -180,13 +81,32 @@ it('ranks relevant shared experiences and stages nested hub skill files', () => 
   }
 });
 
+it('exposes PTC-compatible input and output schemas for every gateway tool', () => {
+  const tools = new Map<string, ToolDefinition>();
+  const ctx = { on: vi.fn(), systemPrompt: { context: vi.fn() },
+    tools: { register: (tool: ToolDefinition) => tools.set(tool.name, tool) } } as unknown as Parameters<typeof gateway>[0];
+  gateway(ctx);
+  expect([...tools.keys()]).toEqual(COLLEAGUE_GATEWAY_TOOL_NAMES);
+  expect(DETENT_GATEWAY_TOOL_NAMES).toHaveLength(8);
+  expect(tools.get('enter_plan_mode')!.parameters).toMatchObject({ properties: { reason: { type: 'string' } } });
+  for (const tool of tools.values()) {
+    assertSupportedJsonSchema(tool.parameters);
+    assertSupportedJsonSchema(tool.output.schema);
+  }
+  const wait = { properties: { waitSeconds: { type: 'integer' } } };
+  expect(tools.get('detent_watch')!.parameters).toMatchObject({ properties: {
+    watch: wait, watches: { items: wait },
+  } });
+});
+
 const sessionToken = 'gateway-test-session-7';
 const proposalId = 'D-1234ABCD';
 
-async function nativeGateway(t: TestContext) {
+async function nativeGateway(t: TestContext, planMode?: object, agent?: object) {
   const tools = new Map<string, ToolDefinition>();
-  gateway({ tools: { register: (tool: ToolDefinition) => tools.set(tool.name, tool) } } as unknown as Parameters<typeof gateway>[0]);
-  expect([...tools.keys()]).toEqual(DETENT_GATEWAY_TOOL_NAMES);
+  gateway({ get: (name: string) => name === 'planMode' ? planMode : undefined,
+    tools: { register: (tool: ToolDefinition) => tools.set(tool.name, tool) } } as unknown as Parameters<typeof gateway>[0]);
+  expect([...tools.keys()]).toEqual(COLLEAGUE_GATEWAY_TOOL_NAMES);
   const calls: { route: string; authorization?: string; body?: unknown }[] = [];
   const reply = { status: 200, value: {} as unknown, before: () => {} };
   const server = createServer(async (req, res) => {
@@ -198,18 +118,45 @@ async function nativeGateway(t: TestContext) {
     const data = req.url === '/v1/services' ? [{ id: 'svc', kind: 'git' }] : reply.value;
     res.writeHead(reply.status, { 'content-type': 'application/json' }).end(typeof data === 'string' ? data : JSON.stringify(data));
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
   t.onTestFinished(() => { server.close(); server.closeAllConnections(); });
-  const address = server.address();
-  if (!address || typeof address === 'string') throw Error('NO_LOOPBACK_PORT');
-  vi.stubEnv('DETENT_GATEWAY_URL', 'http://127.0.0.1:' + address.port);
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw Error('NO_LOOPBACK_PORT');
+    vi.stubEnv('DETENT_GATEWAY_URL', 'http://127.0.0.1:' + address.port);
+  } catch (error) {
+    const e = error as NodeJS.ErrnoException;
+    if (e.code !== 'EPERM' || e.syscall !== 'listen') throw error;
+    // Exercise the same HTTP handler on a paired stream when the outer sandbox denies listeners.
+    const agent = new Agent();
+    agent.createConnection = () => {
+      const [client, peer] = duplexPair();
+      server.emit('connection', peer);
+      return client as Socket;
+    };
+    t.onTestFinished(() => agent.destroy());
+    vi.stubEnv('DETENT_GATEWAY_URL', 'http://127.0.0.1:1');
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const req = new Request(input, init);
+      const call = request(req.url, { agent, method: req.method, headers: Object.fromEntries(req.headers), signal: req.signal });
+      const response = once(call, 'response');
+      call.end(await req.text());
+      const [res] = await response;
+      const responseHeaders = new Headers();
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (Array.isArray(v)) for (const item of v) responseHeaders.append(k, String(item));
+        else if (typeof v === 'string') responseHeaders.set(k, v);
+      }
+      return new Response(await text(res), { status: res.statusCode, headers: responseHeaders });
+    });
+  }
   vi.stubEnv('DETENT_GATEWAY_TOKEN', sessionToken);
   vi.stubEnv('DETENT_CONTEXT_FILE', undefined);
   async function call(name: string, args: object, signal = new AbortController().signal) {
     const tool = tools.get(name)!;
     expect(tool.host).toBe('independent');
-    const result = await tool.execute(args, { signal } as ToolRunContext);
+    const result = await tool.execute(args, { signal, agent } as ToolRunContext);
     expect(validateJsonSchemaValue(tool.output.schema, result)).toEqual([]);
     expect(tool.output.render(args, result as Parameters<typeof tool.output.render>[1])).toEqual([
       { type: 'text', text: JSON.stringify(result) },
@@ -218,6 +165,66 @@ async function nativeGateway(t: TestContext) {
   }
   return { call, calls, tools, reply };
 }
+
+it('enters native planning and refuses mutations before any network or file work', async t => {
+  const agent = { session: { header: {} } };
+  const state = { active: false, pending: false };
+  const planMode = { get: () => state, set: vi.fn((_agent, value) => { state.pending = value; }) };
+  const { call, calls, reply } = await nativeGateway(t, planMode, agent);
+  reply.value = { ok: true, planMode: true };
+  reply.before = () => { expect(planMode.set).not.toHaveBeenCalled(); };
+  expect(await call('enter_plan_mode', { reason: 'compare two approaches' })).toEqual({ status: 'ok', planMode: true });
+  expect(planMode.set).toHaveBeenCalledExactlyOnceWith(agent, true);
+  reply.before = () => {};
+  expect(calls).toEqual([{ route: 'POST /v1/plan-mode', authorization: 'Bearer ' + sessionToken, body: { active: true } }]);
+  for (const active of [false, true]) {
+    Object.assign(state, { active, pending: !active });
+    for (const [name, args] of [
+      ['detent_http', { method: 'POST', path: '/', readOnly: true }],
+      ['detent_http', { method: 'GET', path: '/', readOnly: false }],
+      ['detent_git', { action: 'push_files', params: {} }],
+      ['detent_ssh', { command: 'restart' }], ['detent_ssh', { command: 'read', readOnly: true, stdin: '' }],
+      ['detent_cli', { args: ['write'], bundleDir: 'missing' }], ['detent_cli', { args: [], readOnly: true, stdin: 'x' }],
+      ['detent_cli', { args: [], readOnly: true, env: { FOO: 'x' } }],
+    ] as const) expect(await call(name, { serviceId: 'svc', ...args })).toEqual({
+      outcome: 'denied', tier: 'DENY', error: 'PLAN_MODE_READ_ONLY',
+    });
+  }
+  expect(calls).toHaveLength(1);
+  reply.value = { outcome: 'executed', read: true, status: 200 };
+  for (const [name, args] of [
+    ['detent_http', { method: 'GET', path: '/' }], ['detent_http', { method: 'HEAD', path: '/' }],
+    ['detent_git', { action: 'api_get', params: { path: '/' } }], ['detent_sql', { sql: 'select 1' }],
+    ['detent_ssh', { command: 'read', readOnly: true }], ['detent_cli', { args: [], readOnly: true }],
+  ] as const) expect(await call(name, { serviceId: 'svc', ...args })).toEqual(reply.value);
+  expect(calls).toHaveLength(7);
+});
+
+it.for([undefined, { options: { subagentDepth: 1 } }, { session: { header: { delegationDepth: 1 } } },
+  { session: { header: { origin: 'subagent' } } }])('refuses plan entry without a root agent %j', async (agent, t) => {
+  const planMode = { set: vi.fn() };
+  const { call, calls } = await nativeGateway(t, planMode, agent);
+  expect(await call('enter_plan_mode', {})).toEqual({ status: 'denied', planMode: false });
+  expect(planMode.set).not.toHaveBeenCalled();
+  expect(calls).toEqual([]);
+});
+
+it('checks the gateway at each turn stop without messages, tool events or command text', async t => {
+  const { calls, reply } = await nativeGateway(t);
+  const on = vi.fn();
+  completion({ on } as unknown as Parameters<typeof completion>[0]);
+  expect(on).toHaveBeenCalledExactlyOnceWith('agent/turn-stopping', expect.any(Function));
+  const agent = { steer: vi.fn() };
+  const stop = (turn: number) => on.mock.calls[0][1]({ agent, turn, signal: new AbortController().signal });
+  reply.value = { lastConfirmedMutationAt: new Date().toISOString(), lastConfirmedProposalId: proposalId };
+  await stop(1);
+  await stop(1);
+  await stop(2);
+  expect(calls).toEqual(Array(3).fill({ route: 'GET /v1/read-mark', authorization: 'Bearer ' + sessionToken }));
+  expect(agent.steer).toHaveBeenCalledTimes(2);
+  expect(agent.steer.mock.calls[0][0]).toMatchObject({ source: { kind: 'colleague-check' },
+    content: [{ type: 'text', text: expect.stringContaining(proposalId) }] });
+});
 
 it('discovers session services and read marks and scrubs nested plain JSON, including special keys', async t => {
   const { call, calls, reply } = await nativeGateway(t);
@@ -295,8 +302,8 @@ it('routes proposals and combined watches with validated IDs, scalar maps and no
     reply.value = { proposalId, canceled: action === 'cancel' };
     expect(await call('detent_proposal', { action, proposalId: proposalId.toLowerCase() })).toEqual(reply.value);
   }
-  const watch = { kind: 'timer', targetId: '10' };
-  const poll = { kind: 'http_poll', targetId: 'wait', path: '/value', serviceId: 'svc',
+  const watch = { kind: 'timer', targetId: '10', waitSeconds: 0 };
+  const poll = { kind: 'http_poll', targetId: 'wait', path: '/value', serviceId: 'svc', waitSeconds: 120,
     query: { page: 2 }, headers: { Enabled: false }, expectedValue: { done: true }, barrier: { groupId: 'g', mode: 'all' } };
   const mr = { kind: 'gitlab_mr', targetId: '2', projectId: 1, repo: 'org/repo' };
   reply.value = [{ watchId: 'w-1' }];
@@ -315,6 +322,29 @@ it('routes proposals and combined watches with validated IDs, scalar maps and no
   expect(await call('detent_watch', { action: 'cancel', watchId: '..' })).toHaveProperty('error');
   expect(calls.map(c => c.route)).toEqual(['GET /v1/receipts', 'GET /v1/receipt/' + proposalId, 'POST /v1/cancel/' + proposalId,
     'POST /v1/watches', 'GET /v1/watches', 'DELETE /v1/watches/w-1']);
+});
+
+it('denies HTTP and Git downloads before dispatch or file writes while planning', async t => {
+  const { call, calls, reply } = await nativeGateway(t, { get: () => ({ active: true }) }, {});
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'plan-download-')));
+  t.onTestFinished(() => rmSync(workspace, { recursive: true, force: true }));
+  const context = join(workspace, 'context.json');
+  writeFileSync(context, JSON.stringify({ lab: { workspace } }));
+  vi.stubEnv('DETENT_CONTEXT_FILE', context);
+  const outputFile = join(workspace, 'existing');
+  writeFileSync(outputFile, 'original');
+  reply.value = { outcome: 'executed', status: 200, data: Buffer.from('replacement').toString('base64') };
+  for (const [name, args] of [
+    ['detent_http', { method: 'GET', path: '/file' }],
+    ['detent_http', { method: 'HEAD', path: '/file' }],
+    ['detent_git', { action: 'api_get', params: { path: '/file' } }],
+  ] as const) {
+    expect(await call(name, { serviceId: 'svc', outputFile, ...args })).toEqual({
+      outcome: 'denied', tier: 'DENY', error: 'PLAN_MODE_READ_ONLY',
+    });
+    expect(readFileSync(outputFile, 'utf8')).toBe('original');
+  }
+  expect(calls).toHaveLength(0);
 });
 
 it('keeps local files inside the session roots before dispatch and after the response', async t => {
@@ -395,4 +425,54 @@ it('returns scrubbed client issues, hides server failures, respects aborts and v
     expect(await call('detent_sql', args)).toEqual({ error: 'GATEWAY_UNCONFIGURED' });
   }
   expect(calls).toHaveLength(3);
+});
+
+it('requires a verified gateway lock before changing native plan mode', async t => {
+  const plan = { set: vi.fn() };
+  const { call, reply } = await nativeGateway(t, plan, {});
+  const error = { status: 'error', planMode: false };
+  for (const value of [null, {}, { ok: true }, { ok: false, planMode: true }, { ok: true, planMode: false }]) {
+    reply.value = value;
+    expect(await call('enter_plan_mode', {})).toEqual(error);
+  }
+  reply.status = 403;
+  reply.value = { ok: true, planMode: true };
+  expect(await call('enter_plan_mode', {})).toEqual(error);
+  reply.status = 501;
+  expect(await call('enter_plan_mode', {})).toEqual(error);
+  vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(Error('unavailable'));
+  expect(await call('enter_plan_mode', {})).toEqual(error);
+  vi.stubEnv('DETENT_GATEWAY_TOKEN', undefined);
+  expect(await call('enter_plan_mode', {})).toEqual(error);
+  vi.stubEnv('DETENT_GATEWAY_URL', undefined);
+  vi.stubEnv('DETENT_GATEWAY_TOKEN', sessionToken);
+  expect(await call('enter_plan_mode', {})).toEqual(error);
+  expect(plan.set).not.toHaveBeenCalled();
+  vi.stubEnv('DETENT_GATEWAY_TOKEN', undefined);
+  expect(await call('enter_plan_mode', {})).toEqual({ status: 'ok', planMode: true });
+  expect(plan.set).toHaveBeenCalledOnce();
+});
+
+it('normalizes Git API subpaths and splits inline query strings without decoding %2F', async t => {
+  const { call, calls, reply } = await nativeGateway(t);
+  for (const path of ['projects/42/hooks', ' projects/42/hooks ', '/projects/42/hooks', ' /projects/42/hooks ']) {
+    await call('detent_git', { serviceId: 'svc', action: 'api_get', params: { path } });
+    expect(calls.at(-1)?.body).toEqual({ request: { carrier: 'git', serviceId: 'svc', action: 'api_get', path: '/projects/42/hooks' } });
+  }
+  await call('detent_git', { serviceId: 'svc', action: 'api_get',
+    params: { path: '/projects/group%2Fapp/pipelines?per_page=10&ref=main', query: { per_page: 5 } } });
+  expect(calls.at(-1)?.body).toEqual({ request: {
+    carrier: 'git', serviceId: 'svc', action: 'api_get', path: '/projects/group%2Fapp/pipelines',
+    query: { per_page: '5', ref: 'main' },
+  } });
+  await call('detent_http', { serviceId: 'svc', method: 'GET', path: '/api/v1/query?query=order_api_info' });
+  expect(calls.at(-1)?.body).toEqual({ request: {
+    carrier: 'http', serviceId: 'svc', method: 'GET', path: '/api/v1/query',
+    query: { query: 'order_api_info' },
+  } });
+  reply.value = { governance: { type: 'object', properties: { version: { const: 1 } } } };
+  expect(await call('detent_services', { schema: 'governance' })).toEqual({
+    schema: { type: 'object', properties: { version: { const: 1 } } },
+  });
+  expect(calls.at(-1)?.route).toBe('GET /v1/schema');
 });

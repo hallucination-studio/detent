@@ -156,8 +156,17 @@ export function scrub(value: unknown, secrets: readonly string[], forceMaskStrin
 
 const forbidden = /^(?:authorization|cookie|host|content-length|transfer-encoding|connection|keep-alive|te|trailer|upgrade|expect|forwarded|via|private-token|job-token|x-api-key|x-auth-token|x-(?:http-)?method(?:-override)?|x-original-url|x-rewrite-url|if-match|idempotency-key|x-detent-.*|proxy-.*|x-forwarded-.*|x-amz-(?:security-token|date|content-sha256|credential|signature|algorithm|signedheaders|expires))$/i;
 
+function servicePath(service: Service<'http'>, raw: string, read: boolean) {
+  const path = checkedPath(raw, service.denyPathPrefixes);
+  // Require literal route boundaries before decoding. A host-only credential
+  // exchange may use a different path from the public GET/HEAD surface.
+  if (read && service.readPathPrefixes &&
+      !service.readPathPrefixes.some(p => raw === p || raw.startsWith(p + '/'))) throw Error('PATH_DENIED');
+  return path;
+}
+
 export function validateHttpRequest(service: Service<'http'>, req: HttpRequest) {
-  const path = checkedPath(req.path, service.denyPathPrefixes);
+  const path = servicePath(service, req.path, req.method === 'GET' || req.method === 'HEAD');
   const names = new Set<string>();
   for (const recipe of [service.read, service.write]) {
     if (recipe && 'headerName' in recipe) names.add(recipe.headerName.toLowerCase());
@@ -294,12 +303,12 @@ async function exchange(s: Service<'http'>, req: HttpRequest, guards: WriteGuard
           !isPermittedKeyringOrigin(next.origin, s)) throw Error('REDIRECT_DENIED');
       if (next.origin === base.origin) {
         if (!trusted || next.pathname !== prefix && !next.pathname.startsWith(prefix + '/')) throw Error('REDIRECT_DENIED');
-        checkedPath(next.pathname.slice(prefix.length) || '/', s.denyPathPrefixes);
+        servicePath(s, next.pathname.slice(prefix.length) || '/', true);
       } else {
         if (!s.allowRedirects || !s.allowedRedirectOrigins?.some(o => new URL(o).origin === next.origin))
           throw Error('REDIRECT_DENIED');
         trusted = false;
-        checkedPath(next.pathname, s.denyPathPrefixes);
+        servicePath(s, next.pathname, true);
       }
       url = next;
       continue;

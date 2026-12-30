@@ -160,6 +160,7 @@ const httpServiceSpec = z.strictObject({
   allowRedirects: z.boolean().optional(),
   allowedRedirectOrigins: z.array(z.string().min(1)).nonempty().optional(),
   denyPathPrefixes: z.array(z.string().startsWith('/')).default([]),
+  readPathPrefixes: z.array(z.string().regex(/^\/[\w~-][\w.~-]*(?:\/[\w~-][\w.~-]*)*$/)).optional(),
   defaultTimeoutMs: z.int().positive().max(600000).default(30000),
   maxResponseBytes: z.int().positive().max(64 * 1024 * 1024).default(2 * 1024 * 1024),
   preserveUnsafeIntegersAsStrings: z.boolean().optional(),
@@ -220,6 +221,7 @@ const sshServiceSpec = z.strictObject({
   usernamePattern: z.string().optional(),
   auth: sshAuthSchema,
   defaultTimeoutMs: z.int().positive().max(600000).default(30000),
+  readCommands: z.array(z.string().trim().min(1).max(128)).optional(),
   readCommandPrefixes: z.array(z.string().min(1).max(128)).default([
     'uptime', 'df', 'du', 'free', 'ps', 'top -b', 'ss', 'netstat', 'ls', 'cat', 'head', 'tail',
     'grep', 'awk', 'stat', 'hostname', 'uname', 'whoami', 'id', 'systemctl status', 'systemctl is-active',
@@ -284,7 +286,6 @@ export const keyringConfigSchema = z.strictObject({
   version: z.literal(1).default(1),
   services: z.array(serviceSpecSchema),
 });
-type KeyringConfig = z.infer<typeof keyringConfigSchema>;
 
 export interface ServiceSummary {
   readonly id: string;
@@ -302,6 +303,8 @@ export interface ServiceSummary {
   readonly apiPathPrefix?: string;
   readonly workBranchPrefixes?: readonly string[];
   readonly protectedBranches?: readonly string[];
+  readonly readPathPrefixes?: readonly string[];
+  readonly readCommands?: readonly string[];
   readonly readCommandPrefixes?: readonly string[];
   readonly readSubcommands?: readonly string[];
   readonly allowedSubcommands?: readonly string[];
@@ -310,7 +313,7 @@ export interface ServiceSummary {
 }
 
 export type RatchetTier = 'AUTO' | 'GATED' | 'DENY';
-type GatewayCarrier = ServiceSpec['kind'];
+type GatewayCarrier = ServiceSpec['kind'] | 'plan';
 
 const precheckSpecSchema = z.strictObject({
   carrier: z.enum(['http', 'git']),
@@ -440,7 +443,15 @@ const gatewayCliRequestSchema = z.strictObject({
   readOnly: z.boolean().optional(),
 });
 
+const gatewayPlanRequestSchema = z.strictObject({
+  carrier: z.literal('plan'),
+  serviceId: z.literal('plan'),
+  plan: z.string().trim().min(1).max(65536)
+    .refine(v => Buffer.byteLength(v, 'utf8') <= 65536, 'Plan exceeds 65536 UTF-8 bytes.'),
+});
+
 export const gatewayActionRequestSchema = z.union([
+  gatewayPlanRequestSchema,
   gatewayHttpRequestSchema,
   gatewayGitRequestSchema,
   gatewaySshRequestSchema,
@@ -691,7 +702,6 @@ const hubProjectSchema = z.strictObject({
   }).optional(),
   maxWatchTimeoutSeconds: z.int().min(60).max(86400).optional(),
 });
-type HubProjectGovernance = z.infer<typeof hubProjectSchema>;
 
 export const hubGovernanceSchema = z.strictObject({
   version: z.literal(1).default(1),
@@ -733,6 +743,7 @@ export const watchSpecSchema = z.strictObject({
   terminalStatuses: z.array(z.string().min(1).max(64)).nonempty().optional(),
   expectedValue: z.unknown().optional(),
   timeoutSeconds: z.int().positive().max(2592000).optional(),
+  waitSeconds: z.int().min(0).max(120).optional(),
   barrier: z.strictObject({ groupId: label, mode: z.enum(['all', 'any']) }).optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
 });
@@ -741,6 +752,7 @@ export type WatchSpec = z.infer<typeof watchSpecSchema>;
 export type WakeupKind = 'WEBHOOK' | 'WATCH_MATCH' | 'OVERDUE_POLL' | 'APPROVAL_SETTLED' | 'PIPELINE_FAILED';
 
 export interface WakeupPayload {
+  readonly approvedPlanId?: string;
   readonly source: string;
   readonly summary: string;
   readonly eventKind?: string;
@@ -786,6 +798,7 @@ export interface GatewayService {
   rejectVote(id: string, approver: string, reason?: string): Maybe<void>;
   authorizeVote(id: string, source: string): Maybe<VoteOutcome>;
   authorizeByPolicy(id: string, ruleId: string): Maybe<string>;
+  authorizeAutoReview(id: string, reviewer: string): Maybe<string>;
   commit(id: string, grantId: string): Maybe<ExecutionReceipt>;
   receipt(id: string): Maybe<ExecutionReceipt | undefined>;
   reconcile(effectId: string): Maybe<ExecutionReceipt>;

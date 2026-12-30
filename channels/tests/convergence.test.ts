@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -205,4 +205,28 @@ it('verifies signed-interaction approvals, SSH-signed hub commits, ArtifactStore
     .toBeUndefined();
   expect((await resolver({ project: 'svc', role: 'app', alias: 'app', projectId: 'file:///tmp/local.git', defaultBranch: 'main' }))?.readToken)
     .toBeUndefined();
+});
+
+it('restores sessions while safely retiring learning files in v1 history manifests', async () => {
+  const artifacts = new ArtifactStore(makeTempDir('upgrade-artifacts-'));
+  const history = makeTempDir('upgrade-history-');
+  const ref = artifacts.put('session contents', 'ops');
+  const manifest = (rel: string) => JSON.stringify(artifacts.put(JSON.stringify({
+    v: 1, files: [{ rel, ref }, { rel: 'sessions/history.jsonl', ref }],
+  }), 'ops'));
+  let cursor = manifest('learning/legacy.json');
+  const sync = createArtifactHistorySync(artifacts, {
+    getCursor: async () => cursor, setCursor: async (_, value) => { cursor = value; },
+  }, 'ops', 'gitlab');
+  await sync.load('s', history);
+  expect(readFileSync(join(history, 'sessions/history.jsonl'), 'utf8')).toBe('session contents');
+  expect(existsSync(join(history, 'learning'))).toBe(false);
+  mkdirSync(join(history, 'learning'));
+  writeFileSync(join(history, 'learning/legacy.json'), 'retired');
+  await sync.save('s', history);
+  expect(artifacts.get(JSON.parse(cursor), 'ops').toString()).not.toContain('learning');
+  for (const rel of ['learning/../escape', 'learning//unsafe', 'other/file']) {
+    cursor = manifest(rel);
+    await expect(sync.load('s', history)).rejects.toThrow('INVALID_HISTORY_PATH');
+  }
 });

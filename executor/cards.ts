@@ -1,20 +1,25 @@
+import { fromMarkdown } from 'mdast-util-from-markdown';
+import { gfmFromMarkdown } from 'mdast-util-gfm';
+import { gfm } from 'micromark-extension-gfm';
 import { outbound, redactOutbound, type OutboundPart } from '../gitlab/src/index.ts';
 import type { ActionProposal, ExecutionReceipt, GatewayActionRequest } from './contracts.ts';
 import { canonical } from './seal.ts';
 
-function field(value: string, signingKey: string) {
-  const clean = redactOutbound(value, [signingKey])
+export function sanitizeCardText(value: string, signingKey: string | readonly string[]): string {
+  return redactOutbound(value, typeof signingKey === 'string' ? [signingKey] : signingKey)
     .replace(/\bBasic\s+[^\s,]+/gi, '[redacted]')
-    .replace(/(--[\w-]*(?:token|password|secret|key))\s+(?:"[^"]*"|'[^']*'|\S+)/gi, '$1 [redacted]');
+    .replace(/(--[\w-]*(?:token|password|secret|key))(?:=|\s+)(?:"[^"]*"|'[^']*'|\S+)/gi, '$1 [redacted]');
+}
+
+function field(value: string, signingKey: string) {
+  const clean = sanitizeCardText(value, signingKey);
   return '`' + clean.replace(/[`\r\n<>]/g, ' ').trim() + '`';
 }
 
 function redactPreview(value: unknown, signingKey: string, depth = 0): unknown {
   if (depth > 4) return '[truncated]';
   if (typeof value === 'string') {
-    const clean = redactOutbound(value, [signingKey])
-      .replace(/\bBasic\s+[^\s,]+/gi, '[redacted]')
-      .replace(/(--[\w-]*(?:token|password|secret|key))\s+(?:"[^"]*"|'[^']*'|\S+)/gi, '$1 [redacted]');
+    const clean = sanitizeCardText(value, signingKey);
     return clean.length > 256 ? clean.slice(0, 256) + '…' : clean;
   }
   if (Array.isArray(value)) return value.slice(0, 16).map(v => redactPreview(v, signingKey, depth + 1));
@@ -49,6 +54,62 @@ function cliDetails(r: Extract<GatewayActionRequest, { carrier: 'cli' }>, signin
   return outbound.details('冻结目录文件清单', [outbound.prose(lines.join('\n'))]);
 }
 
+function planDetails(r: Extract<GatewayActionRequest, { carrier: 'plan' }>, signingKey: string): OutboundPart[] {
+  // Redact before splitting so a credential spanning a chunk boundary cannot leak.
+  const source = sanitizeCardText(r.plan, signingKey).replace(/\r\n?/g, '\n');
+  const parts: OutboundPart[] = [];
+  function append(body: string, header = '', closing = '') {
+    const text = Buffer.from(body);
+    const available = 32_000 - Buffer.byteLength(header + closing);
+    // A pathological fence header can leave no room for the code. Indented code needs at most
+    // four extra bytes per line and keeps even a single very long literal line safe.
+    const indentedBudget = Math.floor((32_000 - 4) / 5);
+    const indented = available < indentedBudget;
+    const budget = indented ? indentedBudget : available;
+    for (let start = 0; start < text.length;) {
+      let end = Math.min(start + budget, text.length);
+      if (end < text.length) {
+        const newline = text.subarray(start, end).lastIndexOf(10);
+        if (newline >= 0) end = start + newline + 1;
+        else while ((text[end] & 0xc0) === 0x80) end--;
+      }
+      const chunk = text.toString('utf8', start, end);
+      const content = indented ? '    ' + chunk.replaceAll('\n', '\n    ') : header + chunk + closing;
+      parts.push(outbound.prose(content));
+      if (end < text.length && (header || text[end - 1] === 10)) parts.push(outbound.layout('\n'));
+      start = end;
+    }
+  }
+  let cursor = 0;
+  if (Buffer.byteLength(source) > 32_000) {
+    // Let CommonMark identify the actual blocks. Each outbound part is parsed independently.
+    const tree = fromMarkdown(source, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] });
+    function visit(node: typeof tree | (typeof tree.children)[number]) {
+      if ('children' in node) node.children.forEach(visit);
+      if (node.type !== 'code' || !node.position || !node.value) return;
+      const { start, end } = node.position;
+      if (start.offset === undefined || end.offset === undefined) return;
+      const opening = /^(`{3,}|~{3,})([^\n]*)/.exec(source.slice(start.offset, end.offset));
+      if (!opening) return;
+      // CommonMark already stripped the container and fence indentation from the body.
+      const marker = opening[1][0];
+      let width = 3;
+      for (const [run] of node.value.matchAll(/`{3,}|~{3,}/g))
+        if (run[0] === marker) width = Math.max(width, run.length + 1);
+      const fence = marker.repeat(width);
+      const cleanHeader = fence + opening[2].trim();
+      append(source.slice(cursor, start.offset));
+      if (parts.length) parts.push(outbound.layout('\n'));
+      append(node.value, cleanHeader + '\n', '\n' + fence);
+      parts.push(outbound.layout('\n'));
+      cursor = end.offset;
+    }
+    visit(tree);
+  }
+  append(source.slice(cursor));
+  return outbound.details('待审方案全文', parts);
+}
+
 function target(r: GatewayActionRequest) {
   switch (r.carrier) {
     case 'http': {
@@ -59,6 +120,7 @@ function target(r: GatewayActionRequest) {
     case 'ssh': return [r.targetHost ?? r.serviceId, r.assetId, r.command].filter(Boolean).join(' ');
     case 'cli': return r.args.map((arg, i) => i && /^--[\w-]*(?:token|password|secret|key)$/i.test(r.args[i - 1])
       ? '[redacted]' : JSON.stringify(arg)).join(' ') + (r.bundle?.length ? ' · 冻结目录 ' + r.bundle.length + ' 个文件' : '');
+    case 'plan': return '实施计划评审（批准后按方案推进）';
     case 'sql': return r.serviceId;
     case 'git': {
       const parts: (string | number)[] = [r.action];
@@ -92,8 +154,11 @@ export function renderApprovalCard(p: ActionProposal, registered: boolean, signi
     '**还有哪些没验证**\n\n' + safe(p.unknowns) + (p.rollbackHint ? ' 申请方建议的退路为 ' + safe(p.rollbackHint) + '。' : ' 尚未提供退路。'),
     instructions,
   ];
-  const extra = p.frozenRequest.carrier === 'http' ? httpDetails(p.frozenRequest, signingKey)
-    : p.frozenRequest.carrier === 'cli' ? cliDetails(p.frozenRequest, signingKey) : [];
+  const request = p.frozenRequest;
+  let extra: OutboundPart[] = [];
+  if (request.carrier === 'http') extra = httpDetails(request, signingKey);
+  if (request.carrier === 'plan') extra = planDetails(request, signingKey);
+  if (request.carrier === 'cli') extra = cliDetails(request, signingKey);
   return [outbound.prose(body.join('\n\n')), ...extra, ...outbound.evidence(canonical(p), signingKey)];
 }
 
@@ -106,7 +171,7 @@ export function renderReceiptCard(p: ActionProposal, receipt: ExecutionReceipt, 
     failed: '执行失败。请先核对目标回执。',
     partial: '只确认了部分变更，请勿整批重发。',
     unknown: '还不能确认是否生效。请勿重发，先按原编号查证。',
-    confirmed: '目标已确认执行。业务结果仍需独立复查。',
+    confirmed: p.carrier === 'plan' ? '方案已获批准，开始按方案推进执行。' : '目标已确认执行。业务结果仍需独立复查。',
   }[receipt.status];
   const body = '**' + status + '**\n\n' + field(p.id, signingKey) + ' · ' + field(p.serviceId, signingKey) +
     '，已确认 ' + receipt.appliedCount + ' / ' + receipt.totalCount + ' 项。\n\n记录时间为 ' +

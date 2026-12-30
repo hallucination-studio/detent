@@ -9,10 +9,11 @@ import { extractAssetMap, isGitLabJobTraceRead, isHttpEndpointRead, isJumpServer
   matchesAnsibleTuningCommand, matchesHelmUpgradeCommand, matchesQuotaCtlDeployCommand, parseHelmValues,
   checkAnsibleTuningCommand, checkHelmUpgradeCommand, checkQuotaCtlDeployCommand, type ObservedRead } from '../../e2e/harness/matchers.ts';
 import { Verifier } from '../../e2e/harness/verifier.ts';
+import { startWebhookMux } from '../../e2e/harness/webhook-mux.ts';
 import { LocalDetent, protectHubMain } from '../../e2e/harness/local-detent.ts';
-import type { ActionProposal } from '../../executor/contracts.ts';
+import type { ActionProposal, ExecutionReceipt } from '../../executor/contracts.ts';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 it('hashes nested skills and compiled files and rejects single-byte drift or additions',() => {
@@ -437,8 +438,11 @@ it('reports the failed suite and step before teardown and only retains the faile
     const {run} = await import('../../e2e/cli.ts');
     await expect(run(stack,'all')).rejects.toBe(failure);
     expect(dumpFailure).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({currentStep:'deploy_v2.0.0'}),failure);
-    expect(dumpFailure.mock.invocationCallOrder[0]).toBeLessThan(close.mock.invocationCallOrder[1]);
-    expect(close.mock.calls).toEqual([[{keepRemote:false}],[{keepRemote:true}]]);
+    const retainedIdx = close.mock.calls.findIndex(([opt]) => opt?.keepRemote === true);
+    expect(retainedIdx).toBeGreaterThanOrEqual(0);
+    expect(dumpFailure.mock.invocationCallOrder[0]).toBeLessThan(close.mock.invocationCallOrder[retainedIdx]);
+    expect(close.mock.calls).toHaveLength(2);
+    expect(close.mock.calls).toEqual(expect.arrayContaining([[{keepRemote:false}],[{keepRemote:true}]]));
     const report = () => JSON.parse(readFileSync(join(h.tmp,'report.json'),'utf8'));
     expect(report()).toMatchObject({status:'failed',failedSuite:'quota_ledger',failedStep:'deploy_v2.0.0',
       errorMessage:failure.message,errorStack:failure.stack,failureDump:join(h.tmp,'failure-dump.json')});
@@ -1066,4 +1070,154 @@ it('converges hub main branch protection across concurrent duplicate PostReceive
   expect(rowsSecond).toEqual([row(0, 40)]);
   expect(injectedLateDuplicate).toBe(true);
   expect(threwConflict).toBe(true);
+});
+
+it('accepts only confirmed plan voters from the same room and session or the speaker for JEV and requires the production owner in prod', async ctx => {
+  const { h, v } = localHarness(ctx);
+  let git = { ...scopeCard('D-11111111', ['gitlab:10']).proposal, sessionId: 'case-one',
+    owner: { channel: 'gitlab', permissionDomain: 'app', projectId: 16, topic: 'issue/1', threadScope: 'main',
+      speakerId: '11', audience: 'internal', internal: false } } as ActionProposal;
+  const plan: ActionProposal = { ...git, id: 'D-22222222', carrier: 'plan', serviceId: 'plan',
+    frozenRequest: { carrier: 'plan', serviceId: 'plan', plan: '# Release' } };
+  const policy = { issue_ref: git.id, authorization: 'policy', single_use: 1, granted_budget: 1, approver_id: 'jev:gitlab:10' };
+  vi.spyOn(v, 'rows').mockResolvedValue([policy, { ...policy, issue_ref: plan.id, authorization: 'gitlab', approver_id: 'gitlab:10' }]);
+  let confirmed = true, project = git.project, production = false, delegated = false, currentPlan = plan;
+  vi.spyOn(h.gateway, 'proposal').mockImplementation(async id => {
+    if (id === plan.id) return { ...currentPlan, project };
+    return { ...git, environment: production ? 'prod' : undefined };
+  });
+  vi.spyOn(h.gateway, 'receipt').mockImplementation(async id =>
+    ({ proposalId: id, status: id === plan.id && !confirmed ? 'waiting' : 'confirmed' }) as ExecutionReceipt);
+  vi.spyOn(h.gateway, 'votes').mockImplementation(async () => [{ approver: 'gitlab:10', source: 'note',
+    authorizedAt: 1, ...(delegated && { policyRef: 'other' }) }]);
+  const settled = () => v.settledGitProposals(topic.repo, ['merge_mr']);
+  expect(await settled()).toHaveLength(1);
+  await expect(v.settledGitProposals(topic.repo, ['merge_mr'], 'prod')).rejects.toThrow();
+  const otherSession = { ...plan, sessionId: 'case-two' };
+  const otherIssue = { ...plan, owner: { ...plan.owner, topic: 'issue/2' } };
+  for (const unrelated of [otherSession, otherIssue]) {
+    currentPlan = unrelated;
+    await expect(settled()).rejects.toThrow();
+  }
+  currentPlan = plan;
+  confirmed = false;
+  await expect(settled()).rejects.toThrow();
+  confirmed = true;
+  project = 'other';
+  await expect(settled()).rejects.toThrow();
+  project = git.project;
+  delegated = true;
+  await expect(settled()).rejects.toThrow();
+  delegated = false;
+  policy.approver_id = 'jev:gitlab:11';
+  await expect(settled()).rejects.toThrow();
+  git = { ...git, eligibleApprovers: ['gitlab:11'] };
+  expect(await settled()).toHaveLength(1);
+  policy.approver_id = 'jev:gitlab:10';
+  await expect(settled()).rejects.toThrow();
+  git = { ...git, eligibleApprovers: ['gitlab:10', 'gitlab:11'] };
+  policy.approver_id = 'jev:gitlab:11';
+  production = true;
+  await expect(settled()).rejects.toThrow();
+  policy.approver_id = 'jev:gitlab:10';
+  expect(await settled()).toHaveLength(1);
+  Object.assign(git, { project: 'other' });
+  await expect(settled()).rejects.toThrow();
+});
+
+it('matches GitLab slugs and checks production scope when explicitly requested', async ctx => {
+  const { h, v } = localHarness(ctx);
+  const p = { ...scopeCard('D-33333333', ['gitlab:10']).proposal, sessionId: 'session',
+    owner: { channel: 'gitlab', permissionDomain: 'app', projectId: 16, topic: 'issue/2', threadScope: 'main',
+      speakerId: '11', audience: 'internal', internal: false },
+    frozenRequest: { carrier: 'git', serviceId: 'gitlab', repo: 16, action: 'create_release', tagName: 'v1', description: '' } } satisfies ActionProposal;
+  const grant = { issue_ref: p.id, authorization: 'policy', single_use: 1, granted_budget: 1, approver_id: 'jev:gitlab:11' };
+  vi.spyOn(v, 'rows').mockResolvedValue([grant]);
+  const proposal = vi.spyOn(h.gateway, 'proposal').mockResolvedValue(p);
+  vi.spyOn(h.gateway, 'receipt').mockResolvedValue({ proposalId: p.id, status: 'confirmed' } as ExecutionReceipt);
+  const release = (environment?: string) => v.settledGitProposals(topic.repo, ['create_release'], environment);
+  await expect(release()).rejects.toThrow();
+  const slug = { ...p, eligibleApprovers: ['gitlab:11'],
+    frozenRequest: { ...p.frozenRequest, repo: h.group + '/' + topic.repo } };
+  proposal.mockResolvedValue(slug);
+  expect(await release()).toEqual([slug]);
+  await expect(release('prod')).rejects.toThrow();
+  proposal.mockResolvedValue({ ...slug, frozenRequest: { ...slug.frozenRequest, repo: 'other/' + topic.repo } });
+  expect(await release()).toEqual([]);
+  proposal.mockResolvedValue({ ...p, environment: 'prod' });
+  await expect(release()).rejects.toThrow();
+  grant.approver_id = 'jev:gitlab:10';
+  proposal.mockResolvedValue({ ...p, owner: { ...p.owner, speakerId: '10' }, environment: 'prod' });
+  expect(await release('prod')).toHaveLength(1);
+  proposal.mockResolvedValue({ ...p, owner: { ...p.owner, speakerId: '10' },
+    frozenRequest: { carrier: 'git', serviceId: 'gitlab', repo: 16, action: 'configure_webhook',
+      url: 'https://example.org/webhook', events: { push_events: true } } } as ActionProposal);
+  expect(await v.settledGitProposals(topic.repo, ['configure_webhook'])).toHaveLength(1);
+});
+
+it('isolates step names and deadlines across concurrent steps on the same Verifier', async ctx => {
+  const { v } = localHarness(ctx);
+  const seen: string[] = [];
+  const [fast, slowFail] = await Promise.allSettled([
+    v.step('tuning', async () => {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      seen.push('tuning:' + v.currentStep);
+      return 'ok';
+    }, 2000),
+    v.step('release_fault', async () => {
+      seen.push('release:' + v.currentStep);
+      await v.wait('slow event', async () => false, 15);
+    }, 45),
+  ]);
+  expect(fast).toEqual({ status: 'fulfilled', value: 'ok' });
+  expect(slowFail.status).toBe('rejected');
+  if (slowFail.status === 'rejected') {
+    expect(String(slowFail.reason)).toContain('order_api.release_fault timed out');
+  }
+  expect(seen).toContain('tuning:tuning');
+  expect(seen).toContain('release:release_fault');
+  expect(v.currentStep).toBe('release_fault');
+});
+
+it('routes GitLab token and HMAC webhooks across concurrent suites through WebhookMux', async ctx => {
+  const { createServer } = await import('node:http');
+  const { once } = await import('node:events');
+  const received: string[] = [];
+  const backend = (label: string) => createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    received.push(`${label}:${req.url}:${body}`);
+    res.writeHead(label === 'quota' ? 202 : 204, { 'content-type': 'application/json' }).end();
+  });
+  const s1 = backend('order'), s2 = backend('quota');
+  s1.listen(0, '127.0.0.1');
+  s2.listen(0, '127.0.0.1');
+  await Promise.all([once(s1, 'listening'), once(s2, 'listening')]);
+  const p1 = (s1.address() as { port: number }).port;
+  const p2 = (s2.address() as { port: number }).port;
+  const probe = createServer();
+  probe.listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const muxPort = (probe.address() as { port: number }).port;
+  await new Promise<void>(resolve => probe.close(() => resolve()));
+  const mux = await startWebhookMux(muxPort);
+  ctx.onTestFinished(async () => {
+    await mux.close();
+    s1.close();
+    s2.close();
+  });
+  const orderTarget = { webhook: 'tok-order', releaseHook: 'rel-order', ports: { channel: p1 } };
+  const quotaTarget = { webhook: 'tok-quota', releaseHook: 'rel-quota', ports: { channel: p2 } };
+  await mux.register(orderTarget);
+  await mux.register(quotaTarget);
+  const base = `http://127.0.0.1:${muxPort}`;
+  expect((await fetch(base + '/healthz')).status).toBe(200);
+  expect((await fetch(base + '/webhooks/gitlab', { method: 'POST', headers: { 'x-gitlab-token': 'wrong' }, body: '{}' })).status).toBe(401);
+  expect((await fetch(base + '/webhooks/gitlab', { method: 'POST', headers: { 'x-gitlab-token': 'tok-order' }, body: '{"a":1}' })).status).toBe(204);
+  const payload = '{"releaseTag":"v2.0.0"}';
+  const sig = 'sha256=' + createHmac('sha256', 'rel-quota').update(payload).digest('hex');
+  expect((await fetch(base + '/webhooks/release_ci', { method: 'POST', headers: { 'x-webhook-signature': sig }, body: payload })).status).toBe(202);
+  expect(received).toEqual(['order:/webhooks/gitlab:{"a":1}', 'quota:/webhooks/release_ci:{"releaseTag":"v2.0.0"}']);
+  await mux.unregister(orderTarget);
+  expect((await fetch(base + '/webhooks/gitlab', { method: 'POST', headers: { 'x-gitlab-token': 'tok-order' }, body: '{"a":1}' })).status).toBe(401);
 });

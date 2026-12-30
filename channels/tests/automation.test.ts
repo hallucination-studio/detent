@@ -157,6 +157,7 @@ it('suppresses both repair and fallback wakeups only for a watched work branch f
 
 it('checks pipeline watch ownership before automation and only satisfies requested terminal statuses', async () => {
   const watch: CaseWatch = { watchId: 'branch', kind: 'gitlab_pipeline', repo: 77, targetId: 'work/test',
+    metadata: { approvedPlanId: 'D-1234ABCD' },
     targetSha: sha, createdAt: '2026-02-01T01:00:00.000Z', timeoutAt: '2026-02-01T02:00:00.000Z' };
   const c = { permissionDomain: 'ops', caseId: 'task', watches: [watch] };
   const findCasesByWatch = vi.fn(async () => [c]);
@@ -169,7 +170,8 @@ it('checks pipeline watch ownership before automation and only satisfies request
   expect(findCasesByWatch.mock.calls).toMatchObject(['1', 'work/test', sha].map(targetId =>
     [{ permissionDomain: 'ops', channels: ['gitlab', 'webhook', 'schedule'], kind: 'gitlab_pipeline', targetId }]));
   expect(satisfyWatch).toHaveBeenCalledExactlyOnceWith('task', 'branch', expect.objectContaining({
-    kind: 'WATCH_MATCH', payload: expect.objectContaining({ eventKind: 'gitlab_pipeline', sha, branch: 'work/test' }),
+    kind: 'WATCH_MATCH', payload: expect.objectContaining({ eventKind: 'gitlab_pipeline', sha, branch: 'work/test',
+      approvedPlanId: 'D-1234ABCD', data: pipeline.object_attributes }),
   }), []);
   expect(findCasesByWatch).toHaveBeenCalledBefore(satisfyWatch);
   expect(satisfyWatch).toHaveBeenCalledBefore(onPipelineEvent);
@@ -358,6 +360,7 @@ it('wakes pinned MR watches on a bot merge with a matching head and drains after
   expect(satisfyWatch).not.toHaveBeenCalled();
   expect(claimNextWakeup).toHaveBeenCalledTimes(2);
   claimNextWakeup.mockClear();
+  c.watches[0] = { ...watch, metadata: { approvedPlanId: 'D-1234ABCD' } };
   c.watches.push({ ...watch, watchId: 'unreadable' }, { ...watch, watchId: 'close', terminalStatuses: ['closed'] },
     { ...watch, watchId: 'other', targetId: '23' }, { ...watch, watchId: 'wrong-repo', repo: 1 });
   expect(await send('merge', sha)).toBe(204);
@@ -366,7 +369,7 @@ it('wakes pinned MR watches on a bot merge with a matching head and drains after
   expect(satisfyWatch).toHaveBeenCalledExactlyOnceWith('task', 'mr', {
     dedupKey: digest(['task', 'mr', watch.createdAt]), kind: 'WATCH_MATCH',
     payload: { source: 'gitlab', eventKind: 'gitlab_mr', projectId: 77, topic: { kind: 'mr', iid: 22 }, sha,
-      summary: 'GitLab MR 状态为 merged', data: { iid: 22, state: 'merged', sha } },
+      approvedPlanId: 'D-1234ABCD', summary: 'GitLab MR 状态为 merged', data: { iid: 22, state: 'merged', sha } },
   }, []);
   expect(getProject).not.toHaveBeenCalled();
   expect(satisfyWatch).toHaveBeenCalledBefore(claimNextWakeup);

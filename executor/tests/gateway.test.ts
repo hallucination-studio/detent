@@ -4,7 +4,7 @@ import { request as socketRequest, type IncomingMessage, type ServerResponse } f
 import { Readable } from 'node:stream';
 import { join } from 'node:path';
 import { expect, it, vi, type TestContext } from 'vitest';
-import type { Attempt, Grant, Receipt } from '../../clearinghouse/src/index.ts';
+import { ledgerFixture } from './ledger-fixture.ts';
 import { renderApprovalCard, renderReceiptCard } from '../cards.ts';
 import { gatewayActionRequestSchema, hubGovernanceSchema, matchesBranchPattern, type ActionProposal, type GatewayActionRequest,
   type GatewayCallMeta, type GatewayService, type HubSnapshot, type Partition } from '../contracts.ts';
@@ -13,7 +13,7 @@ import { classifySqlError, resolveSqlSsl } from '../exchange/sql.ts';
 import { executeHttpExchange, scrub } from '../exchange/http.ts';
 import { executeCli, type CliRunner } from '../exchange/cli.ts';
 import { executeGitAction } from '../gateway/git.ts';
-import { classifyRequest, isRead } from '../gateway/classifier.ts';
+import { classifyRequest, isRead, isStrictRead } from '../gateway/classifier.ts';
 import { RatchetGateway, type GatewayOptions } from '../gateway/engine.ts';
 import { createGatewaySocketHandler, startGatewaySocketServer } from '../gateway/socket-server.ts';
 import { listServiceSummaries, resolveKeyring } from '../keyring/index.ts';
@@ -243,6 +243,21 @@ it('resolves only declared global CLI flags and permits inline output formats', 
   }
 });
 
+it('limits automatic SSH to complete commands when configured, including an empty list', () => {
+  const service = keyring.get('ssh');
+  if (service?.kind !== 'ssh') throw Error('WRONG_SERVICE');
+  const exact = { ...service, readCommands: ['uptime', 'whoami'] };
+  const [summary] = listServiceSummaries(new Map([['ssh', exact]]), owner.audience);
+  expect(summary.readCommands).toEqual(exact.readCommands);
+  expect(summary.readCommandPrefixes).toBeUndefined();
+  expect(classifyRequest({ owner, service: exact, request: ssh('uptime') }).tier).toBe('AUTO');
+  for (const command of ['uptime -s', 'whoami ', 'whoami\nid', 'cat file']) {
+    expect(classifyRequest({ owner, service: exact, request: ssh(command) }).tier).toBe('GATED');
+    expect(classifyRequest({ owner, service: exact, request: ssh(command, { readOnly: true }) }).tier).toBe('DENY');
+  }
+  expect(classifyRequest({ owner, service: { ...exact, readCommands: [] }, request: ssh('uptime') }).tier).toBe('GATED');
+});
+
 it('permits SSH display formats while gating file output and shell operators', () => {
   const service = keyring.get('ssh');
   if (service?.kind !== 'ssh') throw Error('WRONG_SERVICE');
@@ -356,49 +371,6 @@ it('checks root hub governance before allowing a work branch push or gating a fo
   expect(check('notes.txt', 'wakeups: [')).toMatchObject(auto);
 });
 
-// Fault injection only. MySQL transactions and concurrency are covered by the integration suite.
-function ledgerFixture() {
-  const grants = new Map<string, Grant>();
-  const attempts = new Map<string, Attempt>();
-  const receipts = new Map<string, Receipt>();
-  const events: string[] = [];
-  let epoch = 0;
-  const ledger: GatewayOptions['ledger'] = {
-    assertAvailable() {},
-    async issueGrant(g) { grants.set(g.grantId, g); },
-    async getGrant(id) { return { ...grants.get(id)!, revoked: false }; },
-    async getAttempt(id) { return attempts.get(id); },
-    async activeAttempt(id) { return [...attempts.values()].find(a => a.effectId === id); },
-    async reserveAndAcquireEpoch(binding, initial) {
-      if (!initial || attempts.has(initial.attemptId)) throw Error('DUPLICATE_EFFECT');
-      events.push('prepare');
-      attempts.set(initial.attemptId, { ...binding, ...initial, fencingEpoch: ++epoch,
-        state: 'PREPARED', totalCount: 1, appliedCount: 0 });
-      return epoch;
-    },
-    async markMayHaveApplied(id, fence) {
-      const a = attempts.get(id)!;
-      expect(a.fencingEpoch).toBe(fence);
-      expect(a.state).toBe('PREPARED');
-      a.state = 'MAY_HAVE_APPLIED';
-      events.push('mark');
-    },
-    async markAborted(id) { attempts.get(id)!.state = 'ABORTED'; events.push('abort'); },
-    async settleAttempt(s) {
-      const attempt = attempts.get(s.attemptId)!;
-      const grant = grants.get(attempt.grantId)!;
-      const receipt = { ...attempt, ...s, changeDigest: grant.changeDigest, authorizedTargetsDigest: grant.authorizedTargetsDigest,
-        seq: receipts.size + 1, signature: 'signed' };
-      receipts.set(s.attemptId, receipt);
-      attempt.state = s.outcome;
-      events.push('settle');
-      return receipt;
-    },
-    async latestReceipt(id) { return receipts.get(id); },
-  };
-  return { ledger, attempts, events, grants };
-}
-
 function setup(ctx: TestContext, overrides: Partial<GatewayOptions> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'detent-test-'));
   ctx.onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
@@ -486,7 +458,32 @@ it('exposes only proven read connection failures and logs nested reset codes wit
   fetch.mockRejectedValueOnce(Error('private details', { cause: { code: 'ECONNRESET' } }));
   expect(await gateway.dispatch(owner, 's', http())).toMatchObject({ reason: 'EXCHANGE_FAILED' });
   expect(warn).toHaveBeenLastCalledWith('GATEWAY_EXCHANGE_FAILED', expect.stringContaining('ECONNRESET'));
+  fetch.mockRejectedValueOnce(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+  expect(await gateway.dispatch(owner, 's', http())).toMatchObject({ reason: 'EXCHANGE_FAILED' });
+  expect(warn).toHaveBeenLastCalledWith('GATEWAY_EXCHANGE_FAILED', expect.stringContaining('UPSTREAM_TIMEOUT'));
   expect(JSON.stringify(warn.mock.calls)).not.toContain('private details');
+});
+
+it('checks HTTP read paths before sending credentials and on redirects', async ctx => {
+  const fetch = vi.fn<typeof globalThis.fetch>();
+  const registry = resolveKeyring({ services: [{ kind: 'http', id: 'api', origin: root + '/api',
+    read: { kind: 'bearer', tokenEnv: 'READ_TOKEN' }, denyPathPrefixes: ['/assets/private'],
+    readPathPrefixes: ['/assets'], allowRedirects: true, allowedRedirectOrigins: ['https://redirect.example.org'] }] }, env);
+  const { gateway } = setup(ctx, { keyring: registry, fetch });
+  expect(listServiceSummaries(registry, owner.audience)[0].readPathPrefixes).toEqual(['/assets']);
+  for (const method of ['GET', 'HEAD']) {
+    for (const path of ['/tokens', '/assets-other', '/assets%2Fdata', '/assets/%2e%2e/tokens', '/assets/%70rivate']) {
+      expect(await gateway.dispatch(owner, 's', http(method, path))).toMatchObject({ outcome: 'denied' });
+    }
+  }
+  expect(fetch).not.toHaveBeenCalled();
+  for (const target of [root + '/api/tokens', 'https://redirect.example.org/tokens']) {
+    fetch.mockClear().mockResolvedValueOnce(Response.redirect(target));
+    expect(await gateway.dispatch(owner, 's', http('GET', '/assets'))).toMatchObject({ outcome: 'denied' });
+    expect(fetch).toHaveBeenCalledOnce();
+  }
+  fetch.mockResolvedValueOnce(Response.json([]));
+  expect(await gateway.dispatch(owner, 's', http('GET', '/assets/3/'))).toMatchObject({ status: 200, read: true });
 });
 
 it('allows default same-origin read redirects only within the service path and denied-prefix boundaries', async ctx => {
@@ -820,6 +817,9 @@ it('never repeats an ambiguous send, even across restart, and requires affirmati
   expect(restarted.sessionReadMark('session')).toMatchObject({
     lastConfirmedProposalId: p.id, lastConfirmedMutationAt: confirmed.executedAt,
   });
+  expect(gateway.sessionReadMark('session')).toBeUndefined();
+  expect(await gateway.receipt(p.id)).toEqual(confirmed);
+  expect(gateway.sessionReadMark('session')).toEqual(restarted.sessionReadMark('session'));
   expect(await gateway.commit(p.id, grant)).toEqual(confirmed);
   expect(gateway.sessionReadMark('session')).toEqual(restarted.sessionReadMark('session'));
   expect(writes).toBe(1);
@@ -1037,6 +1037,86 @@ it('requires root votes for hub merges and re-proves delegated merges against li
   expect(writes).toBe(1);
 });
 
+it('keeps the built-in plan service separate from configured destinations', async ctx => {
+  expect(() => resolveKeyring({ services: [{ kind: 'http', id: 'plan', origin: root,
+    write: { kind: 'bearer', tokenEnv: 'WRITE_TOKEN' } }] }, env)).toThrow('RESERVED_SERVICE_ID');
+  const { gateway } = setup(ctx, { keyring: new Map() });
+  const req = { carrier: 'plan', serviceId: 'plan', plan: '# Prepare' } as const;
+  for (const change of [{ plan: '  ' }, { plan: 'a'.repeat(65537) }, { serviceId: 'api' }, { extra: true }])
+    expect(gatewayActionRequestSchema.safeParse({ ...req, ...change }).success).toBe(false);
+  expect(isRead(req)).toBe(false);
+  expect(isStrictRead(req)).toBe(false);
+  expect(await gateway.listServices(owner)).toEqual([]);
+  expect(await gateway.dispatch(owner, 'session', req, { precheck })).toMatchObject({ tier: 'DENY' });
+  expect(await gateway.dispatch(owner, 'session', req, { reconcile: precheck })).toMatchObject({ tier: 'DENY' });
+});
+
+it('resolves a raw HTTP service called plan by carrier and pins its real configuration', async ctx => {
+  const registry = new Map(keyring);
+  const api = keyring.get('api')!;
+  if (api.kind !== 'http') throw Error('EXPECTED_HTTP');
+  registry.set('plan', { ...api, id: 'plan' });
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({ ok: true }));
+  const { gateway } = setup(ctx, { keyring: registry, fetch });
+  expect(await gateway.dispatch(owner, 's', http('GET', '/read', { serviceId: 'plan' })))
+    .toMatchObject({ outcome: 'executed', data: { ok: true } });
+  const p = await propose(gateway, {}, http('POST', '/write', { serviceId: 'plan' }));
+  const grant = await approve(gateway, p);
+  registry.set('plan', { ...api, id: 'plan', origin: 'https://changed.example.org' });
+  expect(await gateway.commit(p.id, grant)).toMatchObject({ status: 'stale' });
+  expect(fetch).toHaveBeenCalledOnce();
+});
+
+it('reconciles an interrupted plan only from its sealed human approval and exact durable grant', async ctx => {
+  const fetch = vi.fn<typeof globalThis.fetch>();
+  const { gateway, options, ledger, events, grants } = setup(ctx, { fetch, keyring: new Map() });
+  const p = await propose(gateway, {}, action({ carrier: 'plan', serviceId: 'plan', plan: '# Inspect' }));
+  const grantId = await approve(gateway, p);
+  const mark = ledger.markMayHaveApplied;
+  vi.spyOn(ledger, 'markMayHaveApplied').mockImplementationOnce(async (...args) => {
+    await mark(...args);
+    throw Error('INTERRUPTED');
+  });
+  expect(await gateway.commit(p.id, grantId)).toMatchObject({ status: 'unknown' });
+  const restarted = new RatchetGateway(options);
+  const grant = grants.get(grantId)!;
+  grants.set(grantId, { ...grant, approverId: 'unrelated' });
+  expect(await restarted.reconcile(p.effectId)).toMatchObject({ status: 'unknown' });
+  expect(events).toEqual(['prepare', 'mark']);
+  grants.set(grantId, grant);
+  const receipt = await restarted.reconcile(p.effectId);
+  expect(receipt).toMatchObject({ status: 'confirmed', output: { approved: true } });
+  expect(await restarted.reconcile(p.effectId)).toEqual(receipt);
+  expect(await restarted.commit(p.id, grantId)).toEqual(receipt);
+  expect(events).toEqual(['prepare', 'mark', 'settle']);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('seals the complete plan for human review and settles once without a remote mutation or readback obligation', async ctx => {
+  const fetch = vi.fn<typeof globalThis.fetch>();
+  const { gateway, events } = setup(ctx, { fetch, keyring: new Map() });
+  const plan = '# Prepare release\n\n1. Inspect.\n2. Publish.\n' + signingKey + ' glpat-sensitive';
+  const p = await propose(gateway, {}, action({ carrier: 'plan', serviceId: 'plan', plan: '  ' + plan + '  ' }));
+  expect(p).toMatchObject({ id: expect.stringMatching(/^D-[A-F0-9]{8}$/), carrier: 'plan', serviceId: 'plan',
+    level: owner.audience, frozenRequest: { plan }, summary: 'Prepare release', eligibleApprovers: ['one', 'two'],
+    autoApproveEligible: false, unknowns: expect.stringContaining('后续具体变更') });
+  expect(gateway.sessionReadMark('session')?.pendingProposalIds).toEqual([p.id]);
+  const card = JSON.stringify(renderApprovalCard(p, true, signingKey));
+  for (const part of ['实施计划评审', '待审方案全文', '2. Publish.', '同意 ' + p.id]) expect(card).toContain(part);
+  for (const secret of [signingKey, 'glpat-sensitive']) expect(card).not.toContain(secret);
+  await expect(gateway.authorizeAutoReview(p.id, 'jev:one')).rejects.toThrow('POLICY_NOT_DELEGATED');
+  const grant = await approve(gateway, p);
+  expect(await gateway.votes(p.id)).toMatchObject([{ approver: 'one' }]);
+  const receipt = await gateway.commit(p.id, grant);
+  expect(receipt).toMatchObject({ status: 'confirmed', summary: '方案已获批准。', output: { approved: true } });
+  expect(await gateway.commit(p.id, grant)).toEqual(receipt);
+  expect(events).toEqual(['prepare', 'mark', 'settle']);
+  expect(fetch).not.toHaveBeenCalled();
+  expect(JSON.stringify(renderReceiptCard(p, receipt, signingKey))).toContain('方案已获批准，开始按方案推进执行。');
+  expect(gateway.sessionReadMark('session')?.pendingProposalIds ?? []).toEqual([]);
+  expect(gateway.sessionReadMark('session')?.lastConfirmedMutationAt).toBeUndefined();
+});
+
 it('renders mechanical cards that omit body secrets, raw responses and unregistered approval instructions', async ctx => {
   const { gateway } = setup(ctx, { fetch: async () => Response.json({ error: 'never-print', secret: 'sensitive' }, { status: 403 }) });
   const p = await propose(gateway, { summary: 'Token=hide-this' }, http('PATCH', '/config', { body: { password: 'private-value' } }));
@@ -1170,6 +1250,8 @@ it('binds Lab routes to an immutable owner and session and isolates receipts aft
       return { status: result.status, data: await result.json() };
     }
     expect((await request('services', token)).status).toBe(200);
+    expect(await request('plan-mode', token, { active: true })).toEqual({ status: 501, data: { error: 'PLAN_MODE_UNSUPPORTED' } });
+    expect((await request('plan-mode', token, { active: false })).status).toBe(403);
     const schema = await request('schema', token);
     expect(schema.status).toBe(200);
     expect(schema.data).toHaveProperty('request');
@@ -1369,7 +1451,7 @@ it('runs a real pinned executable with only its configured environment and bound
 
 it('uses the configured issuer, consumes a temporary SSH identity, and redacts both output fields', async ctx => {
   const registry = resolveKeyring({ services: [
-    { kind: 'http', id: 'issuer', origin: root, read: { kind: 'bearer', tokenEnv: 'READ_TOKEN' } },
+    { kind: 'http', id: 'issuer', origin: root, read: { kind: 'bearer', tokenEnv: 'READ_TOKEN' }, readPathPrefixes: [] },
     { kind: 'ssh', id: 'ssh', host: 'target', hostKey: 'ssh-ed25519 test', auth: {
       kind: 'http-minted-ephemeral', issuerServiceId: 'issuer', mintPath: '/credential', usernamePath: '/id',
       bodyTemplate: { asset: '{assetId}' } } },
@@ -1400,7 +1482,7 @@ it('never uses error payloads as branch evidence for the pipeline replay key', a
 });
 
 it('stops AUTO writes when the clearinghouse is unavailable without blocking AUTO reads', async ctx => {
-  const send = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+  const send = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
     if (init?.method === 'POST') return Response.json({ id: 99 });
     return Response.json({ commit: { id: sha } });
   });
@@ -1490,8 +1572,10 @@ it('allows metadata but reserves signing and authentication headers', () => {
 
 it('retries unkeyed AUTO writes only after pre-send failure or definite refusal', async ctx => {
   const send = vi.fn<typeof fetch>().mockRejectedValueOnce(Error('lookup unavailable'))
-    .mockImplementation(async (_, init) => init?.method === 'GET' ? Response.json({ commit: { id: sha } })
-      : new Response(null, { status: init?.method === 'HEAD' ? 404 : 201 }));
+    .mockImplementation(async (_, init) => {
+      if (init?.method === 'GET') return Response.json({ commit: { id: sha } });
+      return new Response(null, { status: init?.method === 'HEAD' ? 404 : 201 });
+    });
   const { gateway } = setup(ctx, { fetch: send });
   const run = () => gateway.dispatch(owner, 's', push('detent/work'));
   expect(await run()).toMatchObject({ reason: 'EXCHANGE_FAILED' });
@@ -1568,4 +1652,97 @@ it('rejects unknown webhook event keys such as notes_events at schema validation
     carrier: 'git', serviceId: 'gitlab', action: 'configure_webhook', repo: 1,
     url: 'https://example.org/hook', events: { note_events: true, pipeline_events: true },
   }).success).toBe(true);
+});
+
+it.for(['````', '   ~~~~'])('keeps XML literal across a long %s plan fence', async (fence, ctx) => {
+  const { gateway } = setup(ctx);
+  const header = fence + 'json';
+  const plan = ['# Review', header, '审'.repeat(10_650), '<secret-tag>', '<item>show me</item>',
+    '</secret-tag>', signingKey, fence, 'after the example'].join('\n');
+  const proposal = await propose(gateway, {}, action({ carrier: 'plan', serviceId: 'plan', plan }));
+  const parts = renderApprovalCard(proposal, true, signingKey);
+  const code = parts.filter(part => part.kind === 'prose' && part.value.includes('```json'));
+  expect(code).toHaveLength(2);
+  for (const part of code) {
+    expect(Buffer.byteLength(part.value)).toBeLessThanOrEqual(32_000);
+    expect(part.value.endsWith('```')).toBe(true);
+  }
+  const text = parts.map(part => part.value).join('');
+  expect(text).toContain('<secret-tag>');
+  expect(text).toContain('<item>show me</item>');
+  expect(text).toContain('</secret-tag>');
+  expect(text).toContain('after the example');
+  expect(text).not.toContain(signingKey);
+});
+
+it('preserves four spaces of Python indentation after splitting an indented plan fence', async ctx => {
+  const { gateway } = setup(ctx);
+  const plan = ['# Review', '   ~~~python', '   # ' + 'x'.repeat(31_980), '   if ready:', '       deploy()', '   ~~~'].join('\n');
+  const p = await propose(gateway, {}, action({ carrier: 'plan', serviceId: 'plan', plan }));
+  const text = renderApprovalCard(p, true, signingKey).map(part => part.value).join('\n');
+  expect(text).toContain('\n    deploy()\n');
+});
+
+it('preserves literal XML across chunks of a fence nested in a quoted list', async ctx => {
+  const { gateway } = setup(ctx);
+  const plan = ['# Review', '> - ~~~~xml', '>   ' + 'x'.repeat(31_980), '>   ~~~',
+    '>   <tag>keep</tag>', '>   ~~~~', 'After'].join('\n');
+  const p = await propose(gateway, {}, action({ carrier: 'plan', serviceId: 'plan', plan }));
+  const parts = renderApprovalCard(p, true, signingKey).filter(part => part.kind === 'prose');
+  expect(parts.some(part => part.value.includes('<tag>keep</tag>'))).toBe(true);
+  expect(parts.at(-1)?.value).toContain('After');
+});
+
+it('masks credentials before splitting complete multibyte plan details', async ctx => {
+  const { gateway } = setup(ctx, { keyring: new Map() });
+  const request = { carrier: 'plan', serviceId: 'plan', plan: '# Review' } as const;
+  const p = await propose(gateway, {}, action(request));
+  const prefix = '# Release\nBasic opaque-value\n--password "two words"\n--token=hidden\n';
+  const tail = '\n最后一行必须完整';
+  const long = prefix + '审'.repeat(30_000) + tail;
+  expect(() => gatewayActionRequestSchema.parse({ ...request, plan: long })).toThrow('Plan exceeds 65536 UTF-8 bytes.');
+  const expanded = prefix + 'sk-x '.repeat(120) + '审'.repeat(21_600) + tail;
+  expect(gatewayActionRequestSchema.parse({ ...request, plan: expanded })).toMatchObject({ plan: expanded });
+  for (const plan of [long, expanded]) {
+    const parts = renderApprovalCard({ ...p, frozenRequest: { ...request, plan } }, true, signingKey);
+    const text = parts.map(part => part.value).join('');
+    expect(text).not.toMatch(/opaque-value|two words|hidden|sk-x|\ufffd/);
+    expect(text).toContain(tail.trim());
+    expect(text).toContain('审'.repeat(plan === long ? 30_000 : 21_600));
+  }
+});
+
+it('rechecks live jobs before issuing a grant even immediately after dispatch', async ctx => {
+  let jobs = 0, writes = 0;
+  const { gateway } = setup(ctx, { currentHub: () => snapshot([mergeRule]), fetch: async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    if (init?.method === 'PUT') { writes++; return Response.json({ state: 'merged' }); }
+    if (path.endsWith('/jobs')) return Response.json([{ name: 'build', status: ++jobs === 1 ? 'success' : 'failed' }]);
+    if (path.endsWith('/diffs')) return Response.json([{ new_path: 'src/file', old_path: 'src/old' }]);
+    if (path.endsWith('/pipelines/11')) return Response.json({ id: 11, status: 'success', sha });
+    return Response.json({ sha, state: 'opened', has_conflicts: false, source_branch: 'dev', target_branch: 'main',
+      source_project_id: 7, target_project_id: 7, head_pipeline: { id: 11 } });
+  } });
+  const result = await gateway.dispatch(owner, 'session', merge);
+  expect(result).toMatchObject({ outcome: 'gated', proposal: { autoApproveEligible: true } });
+  expect(result).not.toHaveProperty('autoApproved');
+  expect(jobs).toBe(2);
+  expect(writes).toBe(0);
+});
+
+it('surfaces invalid read responses without exposing write failures', async ctx => {
+  const { gateway } = setup(ctx, { fetch: async () => new Response('not-json') });
+  expect(await gateway.dispatch(owner, 's', http('GET', '/read', { responseMode: 'json' })))
+    .toMatchObject({ outcome: 'denied', reason: 'INVALID_RESPONSE' });
+  const invalid = setup(ctx, { fetch: async () => { throw Error('INVALID_RESPONSE'); } });
+  expect(await invalid.gateway.dispatch(owner, 's', push('detent/feature')))
+    .toMatchObject({ outcome: 'denied', reason: 'EXCHANGE_FAILED' });
+});
+
+it('reports a stale work branch before sending any automatic push', async ctx => {
+  const fetch = vi.fn(async () => Response.json({ commit: { id: 'b'.repeat(40) } }));
+  const { gateway } = setup(ctx, { fetch });
+  expect(await gateway.dispatch(owner, 's', push('detent/feature')))
+    .toMatchObject({ outcome: 'denied', reason: 'STALE' });
+  expect(fetch).toHaveBeenCalledOnce();
 });

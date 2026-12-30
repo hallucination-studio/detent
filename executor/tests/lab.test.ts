@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import type { ServerResponse, IncomingMessage } from 'node:http';
@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { formatScopeContext } from '../../colleague/engineering/context.ts';
 import { createModelProxy } from '../lab/model-proxy.ts';
-import { Readable } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as server from '../server.ts';
@@ -118,6 +118,10 @@ it('dispatches all five carriers with strict gateway fields and file input', () 
       headers: { 'X-Test': 'abc:def' }, body: check, contentType: 'application/json', responseMode: 'tail', readOnly: true },
     { summary: 'inspect', project: 'app', environment: 'staging', precheck: check, reconcile: check,
       rollbackHint: 'restore version', targetScope: 'app:test' }],
+    [['git', 'svc', 'api_get', '--json', '{"path":"projects/42/hooks"}'],
+    { carrier: 'git', serviceId: 'svc', action: 'api_get', path: '/projects/42/hooks' }],
+    [['git', 'svc', 'api_get', '--json', '{"path":" /projects/42/hooks "}'],
+    { carrier: 'git', serviceId: 'svc', action: 'api_get', path: '/projects/42/hooks' }],
     [['git', 'vcs', 'api_get', '--json', '{"carrier":"sql","serviceId":"other","action":"bad","path":"/info"}'],
     { carrier: 'git', serviceId: 'vcs', action: 'api_get', path: '/info' }],
     [['ssh', 'remote', 'uptime', '--host', 'server', '--asset', 'asset', '--account', 'me', '--stdin', '@input',
@@ -314,27 +318,49 @@ it('materializes authorized Git snapshots and omits higher classifications and d
   git(repo, ['add', '.']);
   git(repo, ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'seed']);
   const { projects } = hubGovernanceSchema.parse({ projects: {
-    app: { owners: ['alice'], repos: ['team/service', 'other/service', 3, 4] },
+    app: { owners: ['alice'], repos: ['team/service', 'other/service', 3, 4, 55] },
     hidden: { owners: ['alice'], repos: [5], audience: 'restricted' },
   } });
   const canAccessRepo = vi.fn(async ({ projectId }: { projectId: number | string }) => projectId !== 3);
   const resolveRepoRemote = vi.fn(async ({ projectId }: { projectId: number | string }) => ({
     remoteUrl: pathToFileURL(repo).href, level: projectId === 4 ? 'restricted' as const : 'internal' as const,
+    ...(projectId === 55 ? { slug: 'org/numeric_app', defaultBranch: 'main' } : {}),
   }));
   const failures = vi.fn();
   const repoMirrorDir = join(root, 'shared-mirrors');
   const snapshots = await syncHubProjectSnapshots({ canAccessRepo, resolveRepoRemote, repoMirrorDir }, identity, root, projects, failures);
   expect(readdirSync(repoMirrorDir)).toHaveLength(1);
   expect(failures).not.toHaveBeenCalled();
-  expect(snapshots.map(item => item.projectId)).toEqual(['team/service', 'other/service']);
-  expect(new Set(snapshots.map(item => item.alias)).size).toBe(2);
+  expect(snapshots.map(item => item.projectId)).toEqual(['team/service', 'other/service', 55]);
+  expect(snapshots.find(item => item.projectId === 55)).toMatchObject({
+    alias: 'numeric_app', role: 'numeric_app', slug: 'org/numeric_app', path: '../repos/numeric_app',
+  });
+  expect(new Set(snapshots.map(item => item.alias)).size).toBe(3);
   for (const item of snapshots) {
+    expect(item.path).toBe('../repos/' + item.alias);
     const path = join(root, 'repos', item.alias);
     expect(readFileSync(join(path, 'README'), 'utf8')).toBe('source');
     expect(git(path, ['remote', 'get-url', '--push', 'origin']).trim()).toBe('DISABLED');
   }
-  expect(resolveRepoRemote).toHaveBeenCalledTimes(4);
-  expect(canAccessRepo).toHaveBeenCalledTimes(3);
+  expect(resolveRepoRemote).toHaveBeenCalledTimes(5);
+  expect(canAccessRepo).toHaveBeenCalledTimes(4);
+
+  const collisionRoot = join(root, 'collision-check');
+  mkdirSync(collisionRoot);
+  const collisionFailures: string[] = [];
+  const collisionSnapshots = await syncHubProjectSnapshots({
+    canAccessRepo: async () => true,
+    async resolveRepoRemote({ projectId }) {
+      if (projectId === 55) throw Error('lookup failed');
+      return { remoteUrl: pathToFileURL(repo).href, level: 'internal' as const };
+    },
+    repoMirrorDir,
+  }, identity, collisionRoot, hubGovernanceSchema.parse({
+    projects: { app: { owners: ['alice'], repos: ['team/55', 55] } },
+  }).projects, item => collisionFailures.push(String(item.projectId)));
+  expect(collisionFailures).toEqual(['55']);
+  expect(collisionSnapshots.map(item => item.alias)).toEqual(['55']);
+  expect(readFileSync(join(collisionRoot, 'repos/55/README'), 'utf8')).toBe('source');
 });
 
 it('prints self-describing CLI help without gateway env vars', () => {
@@ -355,6 +381,10 @@ it('prints self-describing CLI help without gateway env vars', () => {
 it('routes environment metadata independently of CLI variables and escapes literal at signs', () => {
   expect(cli(['cli', 'tools', '--environment', 'prod', '--env', 'K=v', '--stdin', '@@literal', '--', 'set']).data)
     .toMatchObject({ meta: { environment: 'prod' }, request: { env: { K: 'v' }, stdin: '@literal' } });
+  expect(cli(['http', 'api', 'GET', '/items/a%2Fb?limit=5']).data.request)
+    .toMatchObject({ path: '/items/a%2Fb', query: { limit: '5' } });
+  expect(cli(['git', 'gitlab', 'api_get', '--json', '{"path":"/projects/a%2Fb/pipelines?per_page=10"}']).data.request)
+    .toMatchObject({ path: '/projects/a%2Fb/pipelines', query: { per_page: '10' } });
   const post = ['http', 'api', 'POST', '/upload'];
   expect(cli([...post, '--multipart', 'field=@@literal']).data.request.multipart).toEqual([{ name: 'field', value: '@literal' }]);
   cli([...post, '--env', 'prod', '--environment', 'test'], 2);
@@ -509,4 +539,56 @@ it('renews a long turn serially, waits before flushing, and closes immediately o
     await vi.advanceTimersByTimeAsync(40_000);
     expect(renew).toHaveBeenCalledTimes(5);
   } finally { vi.useRealTimers(); await lab.close(); }
+});
+
+vi.mock('node:child_process', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
+
+it.each(['completed', 'aborted', 'failed'])('cancels outstanding Zone 2 questions when the turn is %s', async end => {
+  vi.spyOn(server, 'listen').mockResolvedValue({ port: 1, url: 'http://127.0.0.1:1', close: vi.fn() });
+  const stdin = new PassThrough(), stdout = new PassThrough();
+  const child = Object.assign(new ChildProcess(), { stdin, stdout });
+  vi.mocked(spawn).mockReturnValueOnce(child);
+  const question = Promise.withResolvers<AbortSignal>();
+  const emit = (frame: object) => stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n');
+  let workspace: string, complete: () => void;
+  stdin.on('data', data => {
+    const { id, method, params } = JSON.parse(data);
+    if (method === 'runtime/health') emit({ id, result: { ok: true, sessionReady: true, logicalCwd: workspace } });
+    if (method === 'runtime/run') {
+      complete = () => emit({ id, result: { ok: true, dshMessageId: params.dshMessageId, finishReason: 'completed',
+        outcome: { kind: 'completed', body: 'done' } } });
+      emit({ id: 'q', method: 'runtime/user-question', params: { request: {} } });
+    }
+    if (method === 'runtime/close') emit({ id, result: { ok: true } });
+  });
+  stdin.on('finish', () => child.emit('close'));
+  const lab = await openLab({ apiKey: 'unused', runtimeMode: 'zone2', labsDir: join(root, 'labs'),
+    testDriver: { platform: 'linux', prepareLaunch(spec) {
+      workspace = spec.workspace;
+      return { dshBin: '/unused', extraPatches: [], cleanup: vi.fn(), describe: () => 'test' };
+    } },
+    onUserQuestion: async (_, { signal }) => {
+      question.resolve(signal);
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+      return { cancelled: true };
+    },
+  }, identity, async () => true);
+  try {
+    const controller = new AbortController();
+    const turn = lab.run('prompt', [], undefined, undefined, controller.signal);
+    const signal = await question.promise;
+    expect(signal.aborted).toBe(false);
+    if (end === 'completed') {
+      complete!();
+      await expect(turn).resolves.toMatchObject({ finalResponse: 'done' });
+    } else {
+      if (end === 'aborted') controller.abort(Error('ABORTED'));
+      else child.emit('close');
+      await expect(turn).rejects.toThrow(end === 'aborted' ? 'ABORTED' : 'ZONE2_RUNTIME_FAILED');
+    }
+    expect(signal.aborted).toBe(true);
+  } finally { await lab.close(); }
 });

@@ -34,6 +34,7 @@ export type ResolvedService = CarrierHooks & {
   | (Spec<'ssh'> & { privateKey?: string; username?: string; passphrase?: string })
   | (Spec<'sql'> & { username: string; password: string })
   | (Spec<'cli'> & { envSecrets: Values })
+  | { kind: 'plan'; id: 'plan'; level: Classification }
 );
 export type Service<K extends ResolvedService['kind']> = Extract<ResolvedService, { kind: K }>;
 export type KeyringRegistry = ReadonlyMap<string, ResolvedService>;
@@ -127,6 +128,7 @@ export function resolveKeyring(raw: unknown, env: NodeJS.ProcessEnv, hooks: Carr
   if (!config.success) throw Error('INVALID_KEYRING');
   const services = new Map<string, ResolvedService>();
   for (const spec of config.data.services) {
+    if (spec.id === 'plan') throw Error('RESERVED_SERVICE_ID');
     if (services.has(spec.id)) throw Error('DUPLICATE_SERVICE_ID');
     services.set(spec.id, resolve(spec, env, hooks));
   }
@@ -150,7 +152,7 @@ export function loadKeyringFromEnv(env: NodeJS.ProcessEnv, hooks: CarrierHooks =
 
 export function listServiceSummaries(keyring: KeyringRegistry, ceiling: Classification): ServiceSummary[] {
   const secrets = [...keyring.values()].flatMap(s => s.allSecrets);
-  return [...keyring.values()].filter(s => visible(s.level, ceiling)).map(s => ({
+  return [...keyring.values()].filter(s => s.kind !== 'plan').filter(s => visible(s.level, ceiling)).map(s => ({
     id: s.id, kind: s.kind, level: s.level, canWrite: s.canWrite,
     ...(s.description && { description: redactSecretsOnly(s.description, secrets) }),
     ...('origin' in s && { origin: new URL(s.origin).origin }),
@@ -158,7 +160,9 @@ export function listServiceSummaries(keyring: KeyringRegistry, ceiling: Classifi
     ...('environment' in s && s.environment && { environment: s.environment }),
     ...(s.kind === 'git' && { provider: s.provider, apiPathPrefix: s.apiPathPrefix,
       workBranchPrefixes: [...s.workBranchPrefixes], protectedBranches: [...s.protectedBranches] }),
-    ...(s.kind === 'ssh' && { readCommandPrefixes: [...s.readCommandPrefixes] }),
+    ...(s.kind === 'http' && s.readPathPrefixes && { readPathPrefixes: [...s.readPathPrefixes] }),
+    ...(s.kind === 'ssh' && (s.readCommands
+      ? { readCommands: [...s.readCommands] } : { readCommandPrefixes: [...s.readCommandPrefixes] })),
     ...(s.kind === 'cli' && { readSubcommands: [...s.readSubcommands],
       ...(s.globalBooleanFlags.length > 0 && { globalBooleanFlags: [...s.globalBooleanFlags] }),
       ...(s.globalValueFlags.length > 0 && { globalValueFlags: [...s.globalValueFlags] }),

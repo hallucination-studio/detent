@@ -8,6 +8,7 @@ import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import { hubGovernanceSchema, keyringConfigSchema } from '../executor/contracts.ts';
 import { selectIsolationDriver } from '../runtime/src/isolation/index.ts';
+import { sandboxRunner } from '../runtime/src/isolation/bwrap.ts';
 import { resolveMysqlConfig } from '../storage/src/config.ts';
 
 const httpUrl = z.string().trim().refine(value => {
@@ -145,7 +146,7 @@ function validImageRule(raw: string) {
   return /^[a-z0-9][a-z0-9._-]*(?::\d{1,5})?(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)*(?:\/|:[\w.-]{0,128}|@(?:sha256:[a-f0-9]{64})?)?$/i.test(rule);
 }
 
-async function probeStockSandbox(platform: 'darwin' | 'linux', timeoutMs: number): Promise<boolean> {
+async function probeStockSandbox(platform: 'darwin' | 'linux', timeoutMs: number, env: NodeJS.ProcessEnv): Promise<boolean> {
   const sdk = createRequire(import.meta.url).resolve('@deepseek-ai/dsh-sdk-client/package.json');
   const cli = createRequire(sdk).resolve('@deepseek-ai/dsh/package.json');
   const fromSandbox = createRequire(createRequire(cli).resolve('@deepseek-ai/dsh-sandbox-local'));
@@ -158,12 +159,15 @@ async function probeStockSandbox(platform: 'darwin' | 'linux', timeoutMs: number
     return true;
   }
   const start = performance.now();
+  const runner = sandboxRunner(platform, env);
   try {
     const { bwrapProfileArgs } = fromSandbox('@deepseek-ai/dsh-util-bwrap');
     const args = bwrapProfileArgs({ mode: 'read-only', workspaceRoot: '/' });
-    await run('bwrap', [...args, '--', 'true'], options);
+    const [program, ...prefix] = runner?.runnerCommand ?? ['bwrap'];
+    await run(program, [...prefix, ...args, '--', 'true'], options);
     return true;
   } catch {
+    if (runner) return false;
     const { launcherPath, probe } = fromSandbox('@deepseek-ai/node-addon-system/landlock-run');
     const remaining = timeoutMs - Math.ceil(performance.now() - start);
     return remaining > 0 && probe(launcherPath(), { timeoutMs: remaining }) !== 'unusable';
@@ -185,7 +189,7 @@ async function checkIsolation(config: NonNullable<Config['isolation']>, env: Nod
   catch { return finish('fail', 'UNSUPPORTED_ISOLATION_DRIVER'); }
   const failure = platform === 'darwin' ? 'SEATBELT_UNAVAILABLE' : 'SANDBOX_UNAVAILABLE';
   try {
-    const ready = await (opts.probeSandbox ?? probeStockSandbox)(platform, timeoutMs);
+    const ready = await (opts.probeSandbox ? opts.probeSandbox(platform, timeoutMs) : probeStockSandbox(platform, timeoutMs, env));
     return ready ? finish('ok') : finish('fail', failure);
   } catch { return finish('fail', failure); }
 }

@@ -15,7 +15,8 @@ const hash = z.string().regex(HEX_SHA256_RE);
 const request = z.strictObject({ method: z.string(), args: z.array(z.unknown()) });
 const safeCodes = new Set(['UNKNOWN_METHOD', 'INELIGIBLE', 'INVALID_BINDING', 'INVALID_GRANT', 'UNVERIFIED_APPROVAL',
   'ALREADY_REJECTED', 'DUPLICATE_APPROVER', 'ALREADY_AUTHORIZED', 'POLICY_CHANGED', 'POLICY_NOT_DELEGATED', 'EXPIRED',
-  'GRANT_SPENT', 'DUPLICATE_EFFECT', 'PENDING_RECONCILE', 'PROTECTION_HELD', 'BUDGET_EXCEEDED', 'ATTEMPT_NOT_FOUND']);
+  'GRANT_SPENT', 'DUPLICATE_EFFECT', 'PENDING_RECONCILE', 'PROTECTION_HELD', 'STALE_PROTECTION_EPOCH',
+  'BUDGET_EXCEEDED', 'ATTEMPT_NOT_FOUND']);
 const safeError = (code: unknown) => typeof code === 'string' && safeCodes.has(code) ? code : 'GATEWAY_REFUSED';
 
 function invoke(gateway: GatewayService, raw: unknown) {
@@ -38,6 +39,7 @@ function invoke(gateway: GatewayService, raw: unknown) {
       : gateway.rejectVote(...z.tuple([id, label, reason]).parse(args));
     case 'authorizeVote': return gateway.authorizeVote(...z.tuple([id, z.string().min(1).max(65536)]).parse(args));
     case 'authorizeByPolicy': return gateway.authorizeByPolicy(...z.tuple([id, label]).parse(args));
+    case 'authorizeAutoReview': return gateway.authorizeAutoReview(...z.tuple([id, label]).parse(args));
     case 'commit': return gateway.commit(...z.tuple([id, hash]).parse(args));
     case 'reconcile': return gateway.reconcile(...z.tuple([hash]).parse(args));
     case 'proposal': case 'thread': case 'bound': case 'voted': case 'votes': case 'receipt':
@@ -110,6 +112,7 @@ export function createGatewayClient(baseUrl: string, token: string): GatewayServ
     rejectVote: (...args) => call('rejectVote', args),
     authorizeVote: (...args) => call('authorizeVote', args),
     authorizeByPolicy: (...args) => call('authorizeByPolicy', args),
+    authorizeAutoReview: (...args) => call('authorizeAutoReview', args),
     commit: (...args) => call('commit', args),
     receipt: (...args) => call('receipt', args),
     reconcile: (...args) => call('reconcile', args),

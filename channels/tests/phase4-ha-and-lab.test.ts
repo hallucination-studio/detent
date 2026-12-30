@@ -1,4 +1,8 @@
-import { proposal, receipt } from './fixtures.ts';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { ArtifactStore } from '../../executor/artifact-store.ts';
+import { createArtifactHistorySync } from '../config.ts';
+import { proposal, receipt, scratch } from './fixtures.ts';
 import { afterEach, expect, it, vi } from 'vitest';
 import { hubGovernanceSchema } from '../../executor/contracts.ts';
 import type { RelayStore } from '../../executor/relay/store.ts';
@@ -144,4 +148,22 @@ it('allows a full lookup window after late approval without shortening a later e
   const later = proposal({ expiresAt: new Date(now + 60_000).toISOString() });
   await settleProposalAndContinue(later, receipt(later, 'partial'), { relay, reconcileQueue, reconcileTtlMs: 1000 });
   expect(enqueue.mock.calls[1][0].expiresAt).toBe(later.expiresAt);
+});
+
+it('publishes the latest session manifest and skips retired learning entries during restore', async () => {
+  const store = new ArtifactStore(scratch());
+  let cursor: string | undefined;
+  const sync = createArtifactHistorySync(store, {
+    getCursor: async () => cursor, setCursor: async (_, value) => { cursor = value; },
+  }, 'ops', 'gitlab');
+  const dir = scratch();
+  mkdirSync(join(dir, 'sessions'));
+  writeFileSync(join(dir, 'sessions/current.jsonl'), 'updated');
+  await sync.save('session', dir);
+  const manifest = JSON.parse(store.get(JSON.parse(cursor!), 'ops').toString('utf8'));
+  manifest.files.unshift({ rel: 'learning/retired', ref: null });
+  cursor = JSON.stringify(store.put(JSON.stringify(manifest), 'ops'));
+  const restored = scratch();
+  await sync.load('session', restored);
+  expect(readFileSync(join(restored, 'sessions/current.jsonl'), 'utf8')).toBe('updated');
 });

@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -32,10 +33,38 @@ function fixture() {
 }
 
 it('rejects unsupported or mismatched platforms and disabled drivers', () => {
+  expect(() => selectIsolationDriver('darwin', { DETENT_BWRAP_EMPTY_PROC: '1' })).toThrow('UNSUPPORTED_ISOLATION_DRIVER');
+  expect(() => selectIsolationDriver('linux', { DETENT_BWRAP_EMPTY_PROC: 'yes' })).toThrow('UNSUPPORTED_ISOLATION_DRIVER');
   expect(() => selectIsolationDriver('win32', {})).toThrow('UNSUPPORTED_ISOLATION_PLATFORM');
   expect(() => selectIsolationDriver('linux', { DETENT_ISOLATION_DRIVER: 'worker-pool' })).toThrow('WORKER_POOL_DISABLED');
   expect(() => selectIsolationDriver('darwin', { DETENT_ISOLATION_DRIVER: 'unknown-driver' })).toThrow('UNSUPPORTED_ISOLATION_DRIVER');
   expect(() => selectIsolationDriver('darwin', { DETENT_ISOLATION_DRIVER: 'linux' })).toThrow('UNSUPPORTED_ISOLATION_DRIVER');
+});
+
+it('keeps DSH sandbox arguments separate and refuses unexpected mount profiles before the command', async () => {
+  const driver = selectIsolationDriver('linux', { DETENT_BWRAP_EMPTY_PROC: '1' });
+  const launch = await driver.prepareLaunch(fixture());
+  try {
+    const [sandbox] = parse(readFileSync(launch.extraPatches[0], 'utf8'));
+    expect(sandbox.id).toBe('sandbox');
+    expect(sandbox.config.runnerFailureSignatures).toContain('bwrap: ');
+    const [program, flag, script, name] = sandbox.config.runnerCommand;
+    expect(script).toContain('--unshare-pid --tmpfs /proc --remount-ro /proc --die-with-parent "$@"');
+    const profile = ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc', '--die-with-parent'];
+    const args = ['--tmpfs', '/tmp', '--bind', '/space here', '/space here', '--', 'echo', '$HOME', 'a; b', '--proc'];
+    // Capture the exact argv in the unit test. Physical enforcement requires a Linux node.
+    const capture = script.replace('exec /usr/bin/bwrap ', "printf '%s\\n' ");
+    const result = spawnSync(program, [flag, capture, name, ...profile, ...args], { encoding: 'utf8' });
+    expect(result.status).toBe(0);
+    expect(result.stdout.trimEnd().split('\n')).toEqual([
+      ...profile.slice(0, 6), '--tmpfs', '/proc', '--remount-ro', '/proc', '--die-with-parent', ...args,
+    ]);
+    for (const invalid of [[], profile.slice(1), profile.with(5, '--share-net'), profile.with(7, '/other')]) {
+      const denied = spawnSync(program, [flag, script, name, ...invalid, '--', 'touch', join(root, 'must-not-run')]);
+      expect(denied.status).toBe(125);
+      expect(existsSync(join(root, 'must-not-run'))).toBe(false);
+    }
+  } finally { launch.cleanup(); }
 });
 
 it.each(['darwin', 'linux'] as const)('launches stock DSH directly with a bounded sandbox shell on %s', async platform => {
@@ -45,7 +74,11 @@ it.each(['darwin', 'linux'] as const)('launches stock DSH directly with a bounde
   const launch = await driver.prepareLaunch(spec);
   try {
     expect(launch.describe()).toBe('local-workspace');
-    const shell = join(dirname(launch.dshBin), 'scrubbed-shell.mjs');
+    expect(launch.dshBin).toMatch(/\/@deepseek-ai\/dsh\/lib\/bin\.js$/);
+    const dir = dirname(launch.extraPatches[0]);
+    expect(readdirSync(dir).sort()).toEqual(['confined-shell.patch.yml', 'scrubbed-shell.mjs']);
+    expect(statSync(launch.extraPatches[0]).mode & 0o777).toBe(0o400);
+    const shell = join(dir, 'scrubbed-shell.mjs');
     expect(statSync(shell).mode & 0o777).toBe(0o400);
     const source = readFileSync(shell, 'utf8');
     expect(source).toContain('@deepseek-ai/dsh-bash-sandbox');
@@ -55,12 +88,10 @@ it.each(['darwin', 'linux'] as const)('launches stock DSH directly with a bounde
       { id: 'bash-sandbox', disabled: true },
       { insert: [{ id: 'lab-bash', name: shell, config: { timeoutMs: 30_000, maxTimeoutMs: 600_000 } }] },
     ]);
-    const wrapper = readFileSync(launch.dshBin, 'utf8');
-    const cmd = JSON.parse(wrapper.split('\n')[0].slice('const argv = '.length, -1));
-    expect(cmd).toEqual([process.execPath, expect.stringContaining('@deepseek-ai/dsh/')]);
-    expect(wrapper).toContain(dirname(spec.detentCliPath) + ':');
+    expect(launch.envOverrides?.PATH?.split(':')[0]).toBe(dirname(spec.detentCliPath));
   } finally { launch.cleanup(); }
-  expect(existsSync(dirname(launch.dshBin))).toBe(false);
+  expect(existsSync(dirname(launch.extraPatches[0]))).toBe(false);
+  expect(existsSync(launch.dshBin)).toBe(true);
 });
 
 it('rejects root grants, missing inputs and noncanonical or non-socket gateways', async () => {
@@ -75,7 +106,7 @@ it('rejects root grants, missing inputs and noncanonical or non-socket gateways'
   await expect(driver.prepareLaunch({ ...spec, patches: [join(root, 'missing')] })).rejects.toThrow();
 });
 
-it('keeps generated launch files with the protected policy even when both writable directories are nested', async () => {
+it('keeps the shell adapter with the protected policy even when both writable directories are nested', async () => {
   const spec = fixture();
   const sessionHome = join(spec.workspace, 'home');
   const tmpDir = join(spec.workspace, 'tmp');
@@ -83,7 +114,6 @@ it('keeps generated launch files with the protected policy even when both writab
   mkdirSync(tmpDir);
   const launch = await selectIsolationDriver().prepareLaunch({ ...spec, sessionHome, tmpDir });
   try {
-    expect(dirname(dirname(launch.dshBin))).toBe(root);
     expect(dirname(dirname(launch.extraPatches[0]))).toBe(root);
   } finally { launch.cleanup(); }
 });

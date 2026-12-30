@@ -231,6 +231,10 @@ puts t.token
       s.runner = runner.id;
       this.save();
     }
+    if (!c.reuse) {
+      this.compose(['exec','-T','--user','0','gitlab-runner','sh','-ec',
+        "if test -f /etc/gitlab-runner/config.toml; then sed -i 's/^concurrent = [0-9][0-9]*$/concurrent = 4/' /etc/gitlab-runner/config.toml; fi"]);
+    }
     await poll('online GitLab runner',async () => (await this.api('/runners/all?status=online&per_page=100'))
       .some((r: {id: number}) => c.reuse || r.id === s.runner));
   }
@@ -305,7 +309,11 @@ puts t.token
         throw Error('A dedicated MySQL 8 instance is required');
     } finally { await db.end(); }
     await this.api('/user','bot');
-    if (!c.reuse && !(await this.api('/runners/' + this.s.runner)).online) throw Error('Runner offline');
+    if (!c.reuse) {
+      if (!(await this.api('/runners/' + this.s.runner)).online) throw Error('Runner offline');
+      this.compose(['exec','-T','--user','0','gitlab-runner','sh','-ec',
+        "if test -f /etc/gitlab-runner/config.toml; then sed -i 's/^concurrent = [0-9][0-9]*$/concurrent = 4/' /etc/gitlab-runner/config.toml; fi"]);
+    }
     if (!command('ssh-keyscan',['-T','5','-p',String(c.ports.KOKO),c.host]).includes(this.s.jms.kokoKey))
       throw Error('KoKo host key changed');
     for (const node of [1,2] as const) if (this.ssh(node,'whoami') !== 'ops') throw Error('SSH identity');

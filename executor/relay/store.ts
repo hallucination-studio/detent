@@ -16,7 +16,14 @@ export interface CaseWatch extends WatchSpec {
 const payloadBytes = 8 * 1024 * 1024;
 const watchBytes = 1024 * 1024;
 
+export interface CasePlanState {
+  readonly active: boolean;
+  readonly pendingPlanId?: string | null;
+  readonly approvedPlanId?: string;
+}
+
 interface RepairBudget {
+  readonly planState?: CasePlanState;
   readonly reviewRound?: number;
   readonly rejectedDigests?: Readonly<Record<string, string>>;
   readonly repairCommits: number;
@@ -163,7 +170,7 @@ async function saveBudget(tx: MysqlExecutor, caseId: string, budget: RepairBudge
 
 function watchSemanticKey(w: CaseWatch): string {
   return JSON.stringify([w.kind, w.serviceId, w.repo, w.projectId, w.targetId, w.targetSha, w.path,
-    w.statusPath, w.terminalStatuses, w.expectedValue, w.metadata?.speakerId, w.barrier?.groupId, w.barrier?.mode,
+    w.statusPath, w.terminalStatuses, w.expectedValue, w.metadata?.speakerId, w.metadata?.approvedPlanId, w.barrier?.groupId, w.barrier?.mode,
     ...(w.query || w.headers ? [w.query, w.headers] : [])]);
 }
 
@@ -174,8 +181,11 @@ export function barrierResult(watch: CaseWatch, summary: unknown): BarrierResult
 }
 
 function watchPayload(w: CaseWatch, payload: WakeupPayload) {
-  return { ...payload, data: { sample: payload.data, watchId: w.watchId,
-    speakerId: w.metadata?.speakerId, sourceNoteId: w.metadata?.sourceNoteId } };
+  // A single event may satisfy watches registered under different plans or speakers.
+  const approvedPlanId = w.metadata?.approvedPlanId;
+  return { ...payload, approvedPlanId: typeof approvedPlanId === 'string' ? approvedPlanId : undefined,
+    data: { sample: payload.data, watchId: w.watchId,
+      speakerId: w.metadata?.speakerId, sourceNoteId: w.metadata?.sourceNoteId } };
 }
 
 // Keep one copy of the partial results so a 16-way barrier fits the case JSON budget.
@@ -318,6 +328,13 @@ export class RelayStore {
     });
   }
 
+  setPlanState(caseId: string, planState: CasePlanState | undefined) {
+    return this.#write(async tx => {
+      const { budget } = await lockCase(tx, caseId);
+      await saveBudget(tx, caseId, { ...budget, planState });
+    });
+  }
+
   recordRejectedDigest(caseId: string, requestDigest: string, reason?: string) {
     return this.#write(async tx => {
       const { budget } = await lockCase(tx, caseId);
@@ -437,7 +454,8 @@ export class RelayStore {
       for (const watch of batch) {
         const barrier = watch.barrier;
         if (barrier && watches.some(w => w.barrier?.groupId === barrier.groupId &&
-            (w.barrier.mode !== barrier.mode || w.metadata?.speakerId !== watch.metadata?.speakerId)))
+            (w.barrier.mode !== barrier.mode || w.metadata?.speakerId !== watch.metadata?.speakerId ||
+              w.metadata?.approvedPlanId !== watch.metadata?.approvedPlanId)))
           throw Error('BARRIER_BINDING_MISMATCH');
         const semanticKey = watchSemanticKey(watch);
         const existing = watches.find(w => w.watchId === watch.watchId) ??
@@ -475,7 +493,7 @@ export class RelayStore {
         throw Error('WATCH_NOT_FOUND');
       }
       const hits = [first, ...c.watches.filter(w => w !== first && matched.has(w.watchId))];
-      const groups = Map.groupBy(hits, w => JSON.stringify([w.barrier?.groupId, w.metadata?.speakerId]));
+      const groups = Map.groupBy(hits, w => JSON.stringify([w.barrier?.groupId, w.metadata?.speakerId, w.metadata?.approvedPlanId]));
       let watches = [...c.watches];
       let result: { inserted: boolean; wakeup?: WakeupRecord } = { inserted: false };
       for (const group of groups.values()) {

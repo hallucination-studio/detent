@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { digest } from '../../executor/seal.ts';
-import type { HubGovernance, Partition } from '../../executor/contracts.ts';
+import type { HubGovernance, Partition, WakeupPayload } from '../../executor/contracts.ts';
 import type { CaseRecord, CaseWatch, ClaimedWakeup, RelayStore } from '../../executor/relay/store.ts';
 import { gitlabTransientError, type GitLabClient } from '../../gitlab/src/index.ts';
 import { wakeupMeta, wakeupPrompt, type UnattendedWakeLimiter } from '../engine.ts';
@@ -19,13 +19,13 @@ export interface RelayOptions {
 }
 
 type Resume = (room: Partition, input: string, key: string, verify: () => Promise<boolean>,
-  sourceNoteId?: number) => Promise<void>;
+  sourceNoteId?: number, options?: { continuation?: boolean; wakePayload?: WakeupPayload }) => Promise<void>;
 
 export function relayEvents(
   options: RelayOptions & { client: GitLabClient; permissionDomain: string },
   allowed: (project: number) => boolean,
   resume: Resume,
-  drainWakeups: () => Promise<number>,
+  drainWakeups: () => Promise<number> | void,
 ) {
   const { relay, client, permissionDomain } = options;
 
@@ -53,7 +53,7 @@ export function relayEvents(
     };
     if (!await verify()) throw Error('ACCESS_DENIED');
     await admit();
-    await resume(room, wakeupPrompt(wake.payload), wake.dshMessageId, verify, sourceNoteId);
+    await resume(room, wakeupPrompt(wake.payload), wake.dshMessageId, verify, sourceNoteId, { continuation: true, wakePayload: wake.payload });
   }
 
   function canPollWatch(c: CaseRecord, w: CaseWatch) {
@@ -104,6 +104,7 @@ export function relayEvents(
         await relay.satisfyWatch(c.caseId, first.watchId, {
           dedupKey: digest([c.caseId, first.watchId, first.createdAt]), kind: 'WATCH_MATCH',
           payload: { source: 'gitlab', eventKind: 'gitlab_pipeline', branch: ref, sha,
+            ...(typeof first.metadata?.approvedPlanId === 'string' && { approvedPlanId: first.metadata.approvedPlanId }),
             summary: 'GitLab 流水线 ' + id + ' 状态为 ' + status + '。', data: event.object_attributes },
         }, others.map(w => w.watchId));
       }
@@ -138,6 +139,7 @@ export function relayEvents(
       await relay.satisfyWatch(c.caseId, first.watchId, {
         dedupKey: digest([c.caseId, first.watchId, first.createdAt]), kind: 'WATCH_MATCH',
         payload: { source: 'gitlab', eventKind: 'gitlab_mr', projectId: event.project.id, topic: { kind: 'mr', iid },
+          ...(typeof first.metadata?.approvedPlanId === 'string' && { approvedPlanId: first.metadata.approvedPlanId }),
           ...(sha ? { sha } : {}), summary: 'GitLab MR 状态为 ' + state, data: { iid, state, ...(sha ? { sha } : {}) } },
       }, others.map(w => w.watchId));
     }

@@ -25,6 +25,8 @@ export const FORBIDDEN_RUNTIME_SECRETS = [
   'DETENT_IM_APPROVAL_SECRET',
   'DETENT_IM_SIGNING_SECRET',
   'DETENT_IM_SECRET',
+  'DETENT_JEV_API_KEY',
+  'DETENT_JEV_TOKEN',
   'DETENT_EXECUTOR_TOKEN',
   'DETENT_CLEARINGHOUSE_MYSQL_PASSWORD',
   'DETENT_KILL_SWITCH_MYSQL_PASSWORD',
@@ -55,7 +57,7 @@ export function assertZeroExternalSecrets(env: NodeJS.ProcessEnv = process.env):
   }
 }
 
-export const labEnvironment = [
+const labEnvironment = [
   'HOME',
   'TMPDIR',
   'LANG',
@@ -73,8 +75,6 @@ export const labEnvironment = [
   'DETENT_SKILLS_DIR',
   'DETENT_ROOM_SKILLS',
   'DETENT_HISTORY_DIR',
-  'DETENT_SHARED_EXPERIENCE_DIR',
-  'DETENT_EXPERIENCE_ALLOWED_SCOPES',
   'DETENT_ROOM_STORAGE',
 ] as const;
 
@@ -157,11 +157,13 @@ const LAB_ALLOWED_APPROVAL_TOOLS = new Set<string>([
   'bash', 'read', 'write', 'edit', 'apply_patch', 'str_replace_editor',
   'grep', 'glob', 'ls', 'rg',
   'todo_write', 'skill', 'subagent', 'subagent_fork', 'subagent_wait', 'subagent_status',
-  'ptc', 'workflow',
-  'session_query', 'session_search', 'session_trace', 'session_event_read',
+  'wait_agent', 'send_message', 'list_agents',
+  'team_task_create', 'team_task_list', 'team_task_get', 'team_task_update',
+  'enter_worktree', 'exit_worktree',
+  'ptc', 'workflow', 'run_code', 'job_output', 'job_list', 'job_kill',
+  'session_search', 'session_event_search', 'session_trace', 'session_event_trace', 'session_event_read',
   'create_goal', 'get_goal', 'update_goal', 'disarm_goal',
-  'schedule_create', 'schedule_list', 'schedule_delete',
-  'experience_record', 'experience_revise',
+  'ask_user_question', 'enter_plan_mode', 'exit_plan_mode',
   'detent_services', 'detent_http', 'detent_git', 'detent_ssh', 'detent_sql', 'detent_cli', 'detent_proposal', 'detent_watch',
 ]);
 
@@ -192,7 +194,6 @@ export function createSafeApprovalRequestHandler(
   };
 }
 
-// Also embedded in the execve launcher. Keep this function self-contained.
 export function safeNetworkProxies(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const proxies: NodeJS.ProcessEnv = {};
   for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY']) {
@@ -209,14 +210,15 @@ export function safeNetworkProxies(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return proxies;
 }
 
-/** Build a strictly allowlisted env object for Zone 2 harness execution after verifying zero secret leaks. */
-export function buildZone2RuntimeEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  assertZeroExternalSecrets(env);
-  const out: NodeJS.ProcessEnv = {
-    PATH: '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin',
-    DSH_TELEMETRY_DISABLED: '1',
-    ...safeNetworkProxies(env),
-  };
+export function labPath(binDir?: string) {
+  const path = process.platform === 'darwin'
+    ? '/opt/homebrew/bin:/usr/local/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+    : '/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin';
+  return binDir ? binDir + ':' + path : path;
+}
+
+export function scrubLabProcessEnv(env: NodeJS.ProcessEnv = process.env, binDir?: string): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { PATH: labPath(binDir), ...safeNetworkProxies(env) };
   for (const key of labEnvironment) {
     const val = env[key];
     if (typeof val === 'string' && val.length > 0) out[key] = val;
@@ -224,46 +226,48 @@ export function buildZone2RuntimeEnv(env: NodeJS.ProcessEnv = process.env): Node
   return out;
 }
 
-/** Explicit allowlist of DSH plugins permitted inside Zone 2 colleague profile (no dsh-base/sdk-app blacklist). */
+export function buildZone2RuntimeEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  assertZeroExternalSecrets(env);
+  return { DSH_TELEMETRY_DISABLED: '1', ...scrubLabProcessEnv(env), PATH: '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin' };
+}
+
 export const ALLOWLIST_RUNTIME_PLUGINS = [
   '@deepseek-ai/dsh-sdk-app',
   '@deepseek-ai/dsh-sdk-jsonrpc-server',
+  '@deepseek-ai/dsh-ptc-runtime-node',
+  '@deepseek-ai/dsh-tool-registry-ptc',
+  '@deepseek-ai/dsh-jobs-local',
+  '@deepseek-ai/dsh-tool-jobs',
   '@deepseek-ai/dsh-session-persistence-jsonl',
   '@deepseek-ai/dsh-session-query-sqlite',
   '@deepseek-ai/dsh-tool-session-query',
+  '@deepseek-ai/dsh-session-reference',
+  '@deepseek-ai/dsh-session-stats',
+  '@deepseek-ai/dsh-session-turn-outline',
+  '@deepseek-ai/dsh-workspace-changes',
+  '@deepseek-ai/dsh-fs-observation-policy',
+  '@deepseek-ai/dsh-workflow-ptc',
+  '@deepseek-ai/dsh-experimental-worktree',
+  '@deepseek-ai/dsh-experimental-tool-worktree',
+  '@deepseek-ai/dsh-sandbox-policy-git',
   '@deepseek-ai/dsh-skill-filesystem',
   '@deepseek-ai/dsh-mcp-manager',
 ] as const;
 
-export const FORBIDDEN_RUNTIME_PLUGINS = [
-  'web',
-  'web-fetch-http',
-  'tool-web',
-  'web-search-deepseek',
-  'web-deepseek-api',
-  'session-telemetry-otel',
-  'session-log-deepseek',
-  'plugin-package-inventory-deepseek',
-  'plugin-manager',
-  'tool-plugin-manager',
-  'config-editor',
-  'settings',
-  'hmr',
-  'cordis-host-runner',
-  'tool-cordis',
-  'typert',
-  'typert-loader',
-  'typert-gateway',
-  'remote-access',
-  'office-kit',
-  'tool-document',
-  'skill-office',
-  'agent-team',
-  'tool-agent-team',
-  'action-cards',
-  'creation-recommendations',
-  'plugin-recommendations',
+export const FORBIDDEN_BASE_PLUGINS = [
+  'web', 'web-fetch-http', 'tool-web', 'web-search-deepseek', 'web-deepseek-api',
+  'session-telemetry-otel', 'session-log-deepseek', 'plugin-package-inventory-deepseek',
+  'plugin-manager', 'tool-plugin-manager', 'config-editor', 'settings', 'hmr', 'permission',
+  'typert', 'typert-loader', 'typert-gateway', 'remote-access',
 ] as const;
+
+export const FORBIDDEN_INSERT_PLUGINS = [
+  'forge-gitlab', 'experimental-forge-github', 'exec-host-ssh', 'exec-host-ssh-config', 'schedule', 'tool-schedule',
+  'cordis-host-runner', 'tool-cordis', 'office-kit', 'tool-document', 'skill-office', 'action-cards',
+  'creation-recommendations', 'plugin-recommendations',
+] as const;
+
+export const FORBIDDEN_RUNTIME_PLUGINS = [...FORBIDDEN_BASE_PLUGINS, ...FORBIDDEN_INSERT_PLUGINS] as const;
 
 export interface ColleagueRuntimeProfileOptions {
   /** Logical workspace path inside Zone 3 (always /workspace/project by default). */
@@ -302,12 +306,14 @@ export interface ColleagueRuntimeProfileSpec {
  */
 export function buildColleagueRuntimeProfile(options: ColleagueRuntimeProfileOptions): ColleagueRuntimeProfileSpec {
   const modelUrl = new URL(options.modelProxyUrl);
-  if (modelUrl.search || modelUrl.hash || modelUrl.username || modelUrl.password) {
+  if (options.modelProxyUrl.includes('?') || options.modelProxyUrl.includes('#') ||
+      modelUrl.search || modelUrl.hash || modelUrl.username || modelUrl.password) {
     throw new ExecutionError('INVALID_MODEL_PROXY_URL', 'modelProxyUrl must not contain query, hash, or userinfo');
   }
   if (options.gatewayUrl !== undefined) {
     const gateway = new URL(options.gatewayUrl);
     if (!['http:', 'https:'].includes(gateway.protocol) || !['127.0.0.1', 'localhost', '[::1]'].includes(gateway.hostname) ||
+        options.gatewayUrl.includes('?') || options.gatewayUrl.includes('#') ||
         gateway.search || gateway.hash || gateway.username || gateway.password) {
       throw new ExecutionError('INVALID_GATEWAY_URL', 'gatewayUrl must be a loopback endpoint without query, hash, or userinfo');
     }
@@ -350,9 +356,11 @@ export function isDshSessionNotFoundError(error: unknown, sessionId?: string): b
 export function normalizeDshTurnError(error: unknown): unknown {
   if (error instanceof Error) {
     const code = 'code' in error && typeof error.code === 'string' ? error.code : '';
-    if (code === 'SESSION_WRITER_BUSY' || error.message.includes('already owned by an active write handle')) {
+    if (code === 'SESSION_WRITER_BUSY' || error.message.includes('already owned by an active write handle'))
       return new Error('SESSION_WRITER_BUSY', { cause: error });
-    }
+    if (code === 'ABORTED' || code === 'TRANSPORT_CLOSED' || error.name === 'TransportClosedError' ||
+        error.name === 'AbortError' || error.message === 'The Session Agent was disposed before the input finished.')
+      return new ExecutionError('ABORTED', 'ABORTED', { cause: error });
   }
   return error;
 }

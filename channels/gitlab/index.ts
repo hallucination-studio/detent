@@ -1,18 +1,18 @@
 import { createHmac } from 'node:crypto';
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { equal, jsonBody, listen } from '../../executor/server.ts';
 import { digest } from '../../executor/seal.ts';
-import { classification, visible, type ApprovalLocation, type ActionProposal,
-  type ExecutionReceipt, type GatewayDispatchResult } from '../../executor/contracts.ts';
+import { classification, PROPOSAL_ID_RE, visible, type ApprovalLocation, type ActionProposal,
+  type ExecutionReceipt, type GatewayDispatchResult, type WakeupPayload } from '../../executor/contracts.ts';
 import { GitLabClient, gitlabTransientError, internalNote, isGitLabTransientError, NotSent, signedReply, verifyReply, type Note, type Topic } from '../../gitlab/src/index.ts';
 import { assemble, signPreassembled, verifyPreassembled } from '../../gitlab/src/outbound.ts';
 import { caseIdentity, roomPartition, type Colleague, type Partition } from '../colleague.ts';
 import { isMalformedDecisionAttempt, MALFORMED_DECISION_HINT, parseDecisionBatch } from '../../gitlab/src/approvals.ts';
 import { createChannelEngine, tryDelegatedAutoApprove, type ChannelEngineOptions } from '../engine.ts';
 import {
-  classifyReviewTier, formatChangeRequestPrompt, formatThreadCommentContext,
+  classifyReviewTier, formatChangeRequestPrompt, formatThreadCommentContext, isPlanCommand,
   type InboundEventKind, type PriorityTier, type TurnPriorityGate,
 } from '../events.ts';
 import { formatTimestampInZone, mergeBotLabel, type BotLabelPrefix } from '../labels.ts';
@@ -29,11 +29,15 @@ import {
 } from '../webhooks/generic.ts';
 
 const id = z.int().positive();
+const pendingSettlements = z.array(z.strictObject({
+  proposalId: z.string().regex(PROPOSAL_ID_RE), sourceNoteId: id.optional(),
+})).nonempty();
+const terminalReceipts = new Set(['confirmed', 'failed', 'stale']);
 const TRANSIENT_TURN_ERRORS = new Set(['GITLAB_TRANSIENT', 'MIRROR_SYNC_FAILED', 'GITLAB_CONNECT_FAILED']);
 const PERMANENT_GITLAB_ERRORS = new Set([
   'WRONG_TARGET', 'INELIGIBLE', 'UNVERIFIED', 'AUDIENCE_CHANGED', 'NOTE_CHANGED', 'THREAD_CHANGED',
   'WRONG_AUTHOR', 'MISSING_THREAD', 'ALREADY_REJECTED', 'NO_DECISION', 'WRONG_THREAD', 'NOT_HUMAN',
-  'PROTECTION_HELD', 'STALE_PROPOSAL', 'POLICY_CHANGED', 'EXPIRED', 'BUDGET_EXCEEDED',
+  'PROTECTION_HELD', 'STALE_PROTECTION_EPOCH', 'STALE_PROPOSAL', 'POLICY_CHANGED', 'EXPIRED', 'BUDGET_EXCEEDED',
   'DUPLICATE_APPROVER', 'ALREADY_AUTHORIZED', 'INVALID_BINDING', 'POLICY_NOT_DELEGATED',
   'UNVERIFIED_DECISION', 'OUT_OF_SCOPE', 'WRONG_AUDIENCE', 'WRONG_TOPIC', 'OWNER_CHANGED',
 ]);
@@ -55,8 +59,8 @@ function reviewEvidence(item: Awaited<ReturnType<GitLabClient['getMergeRequest']
     }
   }
   const files = Number(item.changes_count);
-  const diffStats = item.diff_stats ?? (hasDiff ? { additions, deletions, files: item.changes?.length }
-    : Number.isSafeInteger(files) ? { files } : undefined);
+  const fileCount: typeof item.diff_stats = Number.isSafeInteger(files) ? { files } : undefined;
+  const diffStats = item.diff_stats ?? (hasDiff ? { additions, deletions, files: item.changes?.length } : fileCount);
   const pipelineStatus = item.head_pipeline?.status ?? item.pipeline?.status;
   const changedPaths = paths.size ? [...paths] : undefined;
   const reviewTier = classifyReviewTier({
@@ -258,11 +262,10 @@ export function webhook(options: Options) {
       throw Error('UNCONFIRMED');
     }
     try {
-      const note = p.noteId
-        ? await client.updateNote(targetProject, topic, id.parse(Number(p.noteId)), body, internal, discussionId)
-        : discussionId
-          ? await client.replyDiscussion(targetProject, topic, discussionId, body, internal)
-          : await client.createNote(targetProject, topic, body, internal);
+      let note;
+      if (p.noteId) note = await client.updateNote(targetProject, topic, id.parse(Number(p.noteId)), body, internal, discussionId);
+      else if (discussionId) note = await client.replyDiscussion(targetProject, topic, discussionId, body, internal);
+      else note = await client.createNote(targetProject, topic, body, internal);
       return String(note.id);
     } catch (err) {
       if (!uncertain && err instanceof NotSent) throw Error('NOT_SENT');
@@ -271,11 +274,14 @@ export function webhook(options: Options) {
   }
 
   let engineRef: ReturnType<typeof createChannelEngine>;
+  const kickWakeups = () => options.inbox
+    ? void engineRef.drainWakeups().catch(() => console.error('WAKEUP_DRAIN_PENDING'))
+    : engineRef.drainWakeups();
   const events = relayEvents(
     options,
     allowed,
     respond,
-    () => engineRef.drainWakeups(),
+    kickWakeups,
   );
   const delivery = brain.gateway && deliveries(
     {
@@ -338,20 +344,20 @@ export function webhook(options: Options) {
     if (event.object_kind === 'push') {
       if (event.after !== '0'.repeat(40)) {
         await options.onPushEvent?.(event);
-        await engineRef.drainWakeups();
+        await kickWakeups();
       }
       return;
     }
     const { object_attributes: attrs, object_kind: kind, user } = event;
-    const inbound: InboundEventKind = kind === 'note' ? 'thread_comment' : kind === 'issue' ? 'work_item' : 'change_request';
+    const inbound: InboundEventKind = ({ note: 'thread_comment', issue: 'work_item', merge_request: 'change_request' } as const)[kind];
     const note = inbound === 'thread_comment';
     if (inbound !== 'change_request' && (attrs.system || user.id === botId ||
         (note ? attrs.action && attrs.action !== 'create' : attrs.action !== 'open' && attrs.action !== 'close'))) return;
     if (note && !['Issue', 'MergeRequest'].includes(attrs.noteable_type ?? ''))
       throw Error('WRONG_TARGET');
     const issue = note ? attrs.noteable_type === 'Issue' : kind === 'issue';
-    const topic: Topic = { kind: issue ? 'issue' : 'mr',
-      iid: id.parse(note ? (issue ? event.issue : event.merge_request)?.iid : attrs.iid) };
+    const target = issue ? event.issue : event.merge_request;
+    const topic: Topic = { kind: issue ? 'issue' : 'mr', iid: id.parse(note ? target?.iid : attrs.iid) };
     if (kind === 'issue' && attrs.action === 'close') {
       issues.get(projectId + ':issue/' + topic.iid)?.abort(Error('ISSUE_CLOSED'));
       return;
@@ -478,11 +484,13 @@ export function webhook(options: Options) {
       anchorKind: issue ? 'work_item' : 'change_request', body: original.body,
       mr: issue ? undefined : { iid: topic.iid, sourceBranch: mr?.source_branch, targetBranch: mr?.target_branch, headSha: mr?.sha },
     });
-    return respond(room, input, kind + '/' + attrs.id, verify, sourceNoteId, { kind: inbound, priority: 'P0' });
+    return respond(room, input, kind + '/' + attrs.id, verify, sourceNoteId,
+      { kind: inbound, priority: 'P0', jevInstruction: original.body });
   }
 
   async function respond(room: Partition, input: string, key: string, verify: () => Promise<boolean>, sourceNoteId?: number,
-    opts?: { fixedReply?: boolean; kind?: InboundEventKind; signal?: AbortSignal; priority?: PriorityTier }) {
+    opts?: { fixedReply?: boolean; continuation?: boolean; wakePayload?: WakeupPayload; jevInstruction?: string;
+      kind?: InboundEventKind; signal?: AbortSignal; priority?: PriorityTier }) {
     const signal = opts?.signal;
     const projectId = Number(room.projectId);
     const [kind, iid] = room.topic.split('/');
@@ -495,6 +503,7 @@ export function webhook(options: Options) {
     const turnRef = ref('turn', JSON.stringify([conversationRef, ...(
       eventId === undefined ? ['wake', key] : [eventKind, Number(eventId), ...revision])]));
     const mutatedPath = join(receiptDir, turnRef + '.mutated');
+    const settlementsPath = join(receiptDir, turnRef + '.settlements.json');
     let mutated = false;
     const onMutation = () => {
       if (mutated) return;
@@ -521,6 +530,21 @@ export function webhook(options: Options) {
     }
     async function publish() {
       if (signal?.aborted) return;
+      // Re-enqueue only sealed receipts. Repeated settlement uses the existing wakeup dedup key.
+      if (existsSync(settlementsPath)) {
+        if (!brain.gateway) throw Error('MISSING_GATEWAY');
+        await check();
+        const entries = pendingSettlements.parse(JSON.parse(readFileSync(settlementsPath, 'utf8')));
+        for (const entry of entries) {
+          const proposal = await brain.gateway.proposal(entry.proposalId);
+          if (proposal.id !== entry.proposalId || roomPartition(proposal.owner, options.sharedThreadSessions) !==
+              roomPartition(room, options.sharedThreadSessions)) throw Error('OWNER_CHANGED');
+          const receipt = await brain.gateway.receipt(entry.proposalId);
+          if (!receipt || !terminalReceipts.has(receipt.status)) throw Error('MISSING_RECEIPT');
+          await engineRef.settleProposalAndContinue(proposal, receipt, { sourceNoteId: entry.sourceNoteId });
+        }
+        unlinkSync(settlementsPath);
+      }
       const privateNotice = join(receiptDir, turnRef + '.notice');
       if (existsSync(privateNotice)) return;
       const prior = await discover();
@@ -606,6 +630,7 @@ export function webhook(options: Options) {
         return;
       }
       let effectiveInput = input;
+      let transcript: string | undefined;
       if (options.backfillHistory && sourceNoteId) {
         const priorNotes = await backfillVisibleHistory(client, projectId, topic, {
           internal, discussionId, beforeNoteId: sourceNoteId,
@@ -613,8 +638,17 @@ export function webhook(options: Options) {
           speakerId: Number(room.speakerId), botId, conversationRef, signingKey, maxPages: 3, maxItems: 20,
         }).catch(() => []);
         if (priorNotes.length) {
-          const transcript = priorNotes.map(n => `[#${n.id} ${n.author.id === botId ? 'bot' : 'user'}]: ${n.body.split('\n\n<!-- detent:reply ')[0].slice(0, 600)}`).join('\n');
-          effectiveInput = `历史同可见域对话（仅作上下文参考）：\n${transcript}\n\n---\n\n${input}`;
+          const notes = priorNotes.map(n => {
+            const body = n.body.split('\n\n<!-- detent:reply ')[0].slice(0, 600);
+            return `[#${n.id} ${n.author.id === botId ? 'bot' : 'user'}]: ${body}`;
+          });
+          transcript = notes.join('\n');
+          const quoted = notes.map(note => note.replaceAll('\n', '\n> ')).join('\n');
+          const cmd = isPlanCommand(input);
+          const history = '历史同可见域对话（仅作上下文参考）：\n' + quoted;
+          if (cmd?.bare) effectiveInput = input.trim();
+          else if (cmd) effectiveInput = input.trimStart() + '\n\n---\n\n' + history;
+          else effectiveInput = history + '\n\n---\n\n' + input;
         }
       }
       await syncIssueLabel(room, topic, 'working');
@@ -651,15 +685,30 @@ export function webhook(options: Options) {
         // An automatic review cannot turn proposed changes into approvals or writes.
         output = await brain.ask(room, effectiveInput, verify,
           opts?.kind === 'change_request' ? undefined : (id, result) => proposals.set(id, result), sourceNoteId,
-          { onMutation, signal, sharedThreadSessions: options.sharedThreadSessions, readOnly: opts?.kind === 'change_request' });
+          { onMutation, signal, sharedThreadSessions: options.sharedThreadSessions,
+            ...(!opts?.continuation && { jevInstruction: opts?.jevInstruction ?? input, jevContext: transcript }),
+            readOnly: opts?.kind === 'change_request', continuation: opts?.continuation, wakePayload: opts?.wakePayload });
       } catch (err) {
-        if (mutated) throw err;
+        if (mutated) {
+          const recovered = [...proposals.values()].flatMap(({ proposal, receipt, autoApproved }) =>
+            autoApproved && receipt && terminalReceipts.has(receipt.status) ? [{ proposal, receipt }] : []);
+          if (recovered.length) {
+            const entries = recovered.map(({ proposal }) => ({ proposalId: proposal.id, sourceNoteId }));
+            const temp = settlementsPath + '.tmp';
+            writeFileSync(temp, JSON.stringify(entries), { mode: 0o600, flush: true });
+            renameSync(temp, settlementsPath);
+            for (const { proposal, receipt } of recovered)
+              await engineRef.settleProposalAndContinue(proposal, receipt, { sourceNoteId });
+            unlinkSync(settlementsPath);
+          }
+          throw err;
+        }
         const code = err instanceof Error ? err.message : String(err);
         if (!signal?.aborted && !proposals.size && (code === 'SESSION_WRITER_BUSY' ||
             code === 'LAB_LIMIT' || TRANSIENT_TURN_ERRORS.has(code) || isGitLabTransientError(err))) throw err;
         proposals.clear();
         if (signal?.aborted) output = '';
-        else if (/disposed|ABORTED|LAB_EXPIRED/i.test(code)) {
+        else if (code === 'ABORTED' || code === 'LAB_EXPIRED') {
           output = '本轮实验室会话超时中止，未完成全部核查（请按需手动续跑）。';
           status = 'blocked';
         } else {
@@ -680,14 +729,15 @@ export function webhook(options: Options) {
       }
       if (signal?.aborted) {
         if (!running) return;
-        const reason = signal.reason?.message;
-        output = reason === 'MR_TERMINAL' ? 'MR 已合并或关闭，自动评审已结束。'
-          : reason === 'MR_SUPERSEDED' ? 'MR 已更新至新提交，旧评审已自动终止。'
-          : reason === 'MR_HUMAN_TURN' ? '已有新的评论请求，自动评审已结束。'
-          : reason === 'ISSUE_CLOSED' ? 'Issue 已关闭，本轮处理已结束。'
-          : reason === 'ISSUE_SUPERSEDED' ? 'Issue 已有新请求，旧处理已终止。'
-          : '服务正在关闭，本轮评审未完成。';
-        status = ['MR_TERMINAL', 'MR_SUPERSEDED', 'MR_HUMAN_TURN', 'ISSUE_CLOSED', 'ISSUE_SUPERSEDED'].includes(reason) ? 'done' : 'blocked';
+        const message = new Map([
+          ['MR_TERMINAL', 'MR 已合并或关闭，自动评审已结束。'],
+          ['MR_SUPERSEDED', 'MR 已更新至新提交，旧评审已自动终止。'],
+          ['MR_HUMAN_TURN', '已有新的评论请求，自动评审已结束。'],
+          ['ISSUE_CLOSED', 'Issue 已关闭，本轮处理已结束。'],
+          ['ISSUE_SUPERSEDED', 'Issue 已有新请求，旧处理已终止。'],
+        ]).get(signal.reason?.message);
+        output = message ?? '服务正在关闭，本轮评审未完成。';
+        status = message ? 'done' : 'blocked';
         proposals.clear();
       }
       let hidden = false;
@@ -744,7 +794,7 @@ export function webhook(options: Options) {
     async function serialize() {
       const previous = pending.get(conversationRef) ?? Promise.resolve();
       const task = previous.then(publish, publish).catch(async error => {
-        if (!mutated) throw error;
+        if (!mutated || existsSync(settlementsPath)) throw error;
         console.warn('TURN_POST_MUTATION_ERROR', error instanceof Error ? error.message : 'UNKNOWN');
         await sealBlocked?.().catch(() => undefined);
       });

@@ -1,4 +1,4 @@
-import { scratch, using } from './fixtures.ts';
+import { proposal, receipt, scratch, using } from './fixtures.ts';
 vi.mock('../../executor/lab/workspace.ts', () => ({ openLab: vi.fn() }));
 import { linkSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -11,7 +11,7 @@ import type { GitLabClient } from '../../gitlab/src/index.ts';
 import type { MysqlClient } from '../../storage/src/index.ts';
 import { caseIdentity, Colleague, roomPartition, type Partition } from '../colleague.ts';
 import { createChannelEngine } from '../engine.ts';
-import { backfillVisibleHistory } from '../gitlab/index.ts';
+import { backfillVisibleHistory, webhook } from '../gitlab/index.ts';
 const alice: Partition = { channel: 'gitlab', permissionDomain: 'team', projectId: 5, topic: 'issue/3',
   threadScope: 'timeline', speakerId: '11', audience: 'internal', internal: false };
 const bob = { ...alice, speakerId: '22' };
@@ -74,19 +74,21 @@ it('shares only thread history and enforces every other identity dimension and f
   const alias = scratch();
   symlinkSync(thread.history, join(alias, 'threads'));
   expect(() => threadHistoryPartition(alias, alice)).toThrow('UNSAFE_MEMORY');
-  const db = join(thread.history, 'session-query.sqlite');
-  writeFileSync(db, '');
-  linkSync(db, join(root, 'link'));
-  expect(() => threadHistoryPartition(root, alice)).toThrow('UNSAFE_HISTORY');
+  for (const name of ['sessions', 'rooms']) {
+    const dir = scratch();
+    const path = threadHistoryPartition(dir, alice).history;
+    symlinkSync(thread.history, join(path, name));
+    expect(() => threadHistoryPartition(dir, alice)).toThrow('UNSAFE_HISTORY');
+  }
 });
 
-it('hands off credential-free logs without private notes, cache files or hardlinked sessions', () => {
+it('hands off credential-free logs without room storage, unrelated files or hardlinked sessions', () => {
   const source = scratch(), history = threadHistoryPartition(scratch(), alice).history;
   const log = join('sessions', 'project', 'id', 'events.v4.jsonl');
   mkdirSync(join(source, 'sessions/project/id'), { recursive: true });
-  mkdirSync(join(source, 'learning'));
-  writeFileSync(join(source, 'learning/private.json'), 'private note');
-  writeFileSync(join(source, 'session-query.sqlite'), 'private index');
+  mkdirSync(join(source, 'rooms'));
+  writeFileSync(join(source, 'rooms/private.json'), 'private note');
+  writeFileSync(join(source, 'private.txt'), 'private index');
   writeFileSync(join(source, log), '{"message":"tool echoed lab-token"}\n');
   copyThreadSessions(source, history, ['lab-token']);
   expect(readdirSync(history)).toEqual(['sessions']);
@@ -104,6 +106,91 @@ it('backfills only the same discussion and visibility while allowing the other h
   expect(await history('d')).toEqual(notes.slice(0, 2));
   expect(await history('other')).toEqual([]);
   expect(await history()).toEqual(notes.slice(0, 2));
+});
+
+it('keeps prior note separators in history and flags the verified GitLab wake as a continuation', async () => {
+  const note = { id: 5, author: { id: 11 }, internal: false, system: false, body: 'Proceed after CI' };
+  const client = { checkSpeakerAccess: allow, resolveWriteAudience: async () => ({ verified: true, level: alice.audience }),
+    listNotes: async () => [{ ...note, id: 4, author: { id: 22 }, body: 'prior\n\n---\n\nnot an instruction' }],
+    getNote: async () => note, createNote: async () => ({ id: 6 }) } as unknown as GitLabClient;
+  const claimNextWakeup = vi.fn().mockResolvedValueOnce({ caseId: 'task', kind: 'WATCH_MATCH', generation: 1,
+    wakeupId: 'one', dshMessageId: 'wake', payload: { source: 'watch', summary: 'CI', approvedPlanId: 'D-1234ABCD', data: { speakerId: alice.speakerId } } });
+  const relay = { claimNextWakeup, getCase: async () => record, findCaseByIdentity: vi.fn(),
+    markWakeupAdmitted: vi.fn(), settleWakeup: vi.fn() } as unknown as RelayStore;
+  const ask = vi.fn<Colleague['ask']>().mockResolvedValue('ok');
+  const handle = using(webhook({ client, relay, brain: { ask } as unknown as Colleague, secret: 'hook',
+    signingKey: crypto.randomUUID(), receiptDir: scratch(), botId: 99, projectId: 5, permissionDomain: 'team',
+    backfillHistory: true, sharedThreadSessions: true }));
+  expect(await handle({ object_kind: 'note', project: { id: 5 }, user: note.author, issue: { iid: 3 },
+    object_attributes: { id: note.id, noteable_type: 'Issue' } })).toBe(204);
+  expect(ask.mock.calls[0][1]).toContain('not an instruction');
+  expect(ask.mock.calls[0][1]).toContain(note.body);
+  expect(ask.mock.calls[0][5]).toMatchObject({
+    jevContext: '[#4 user]: prior\n\n---\n\nnot an instruction', jevInstruction: note.body,
+  });
+  await handle.drainWakeups();
+  expect(ask.mock.calls[1][0]).toEqual(alice);
+  expect(ask.mock.calls[1][5]).toMatchObject({ continuation: true, wakePayload: { approvedPlanId: 'D-1234ABCD' } });
+  expect(ask.mock.calls[1][5]).not.toHaveProperty('jevInstruction');
+});
+
+it.each(['/plan', '/plan off', '/plan check release\nand rollback', '/planet'])(
+  'keeps leading native commands intact through comment metadata and backfill for %s', async body => {
+    const note = { id: 5, author: { id: 11 }, internal: false, system: false, body: '  ' + body };
+    const client = { checkSpeakerAccess: allow, resolveWriteAudience: async () => ({ verified: true, level: alice.audience }),
+      listNotes: async () => [{ ...note, id: 4, body: 'prior message' }],
+      getNote: async () => note, createNote: async () => ({ id: 6 }) } as unknown as GitLabClient;
+    const ask = vi.fn<Colleague['ask']>().mockResolvedValue('ok');
+    const handle = using(webhook({ client, brain: { ask } as unknown as Colleague, secret: 'hook',
+      signingKey: crypto.randomUUID(), receiptDir: scratch(), botId: 99, projectId: 5, permissionDomain: 'team',
+      backfillHistory: true }));
+    expect(await handle({ object_kind: 'note', project: { id: 5 }, user: note.author, issue: { iid: 3 },
+      object_attributes: { id: note.id, noteable_type: 'Issue' } })).toBe(204);
+    const input = ask.mock.calls[0][1];
+    if (body === '/plan' || body === '/plan off') expect(input).toBe(body);
+    else {
+      expect(input).toContain('prior message');
+      expect(input).toContain('thread_comment');
+      expect(input.startsWith(body + '\n\n---\n')).toBe(body !== '/planet');
+    }
+  });
+
+it.each([false, true])('settles a recovered JEV receipt after a Lab crash (retry %s)', async retry => {
+  const note = { id: 5, author: { id: 11 }, internal: false, system: false, body: 'Proceed after CI' };
+  const client = { checkSpeakerAccess: allow, resolveWriteAudience: async () => ({ verified: true, level: alice.audience }),
+    listNotes: async () => [], getNote: async () => note, createNote: async () => ({ id: 6 }) } as unknown as GitLabClient;
+  const enqueueWakeup = vi.fn();
+  if (retry) enqueueWakeup.mockRejectedValueOnce(Error('ER_LOCK_DEADLOCK'));
+  const relay = { ensureCase: async () => record, findCaseByIdentity: vi.fn(), enqueueWakeup } as unknown as RelayStore;
+  const p = proposal({ owner: alice }), r = receipt(p);
+  const ask = vi.fn<Colleague['ask']>(async (_room, _input, _verify, onProposal, _id, opts) => {
+    opts?.onMutation?.();
+    onProposal?.(p.id, { outcome: 'gated', tier: 'GATED', proposal: p, autoApproved: true, receipt: r });
+    throw Error('LAB_CRASHED');
+  });
+  const gateway = { proposal: vi.fn(async () => p), receipt: vi.fn(async () => r) };
+  const receiptDir = scratch(), signingKey = crypto.randomUUID();
+  const start = () => using(webhook({ client, relay, brain: { ask, gateway } as unknown as Colleague, secret: 'hook',
+    signingKey, receiptDir, cardKey: crypto.randomUUID(), botId: 99, projectId: 5, permissionDomain: 'team' }));
+  const event = { object_kind: 'note', project: { id: 5 }, user: note.author, issue: { iid: 3 },
+    object_attributes: { id: note.id, noteable_type: 'Issue' } };
+  const journal = () => readdirSync(receiptDir).filter(name => name.endsWith('.settlements.json'));
+  const first = start();
+  expect(await first(event)).toBe(retry ? 409 : 204);
+  if (retry) {
+    expect(JSON.parse(readFileSync(join(receiptDir, journal()[0]), 'utf8'))).toEqual([{ proposalId: p.id, sourceNoteId: 5 }]);
+    await first.close();
+    expect(await start()(event)).toBe(204);
+    expect(gateway.proposal).toHaveBeenCalledWith(p.id);
+    expect(gateway.receipt).toHaveBeenCalledWith(p.id);
+    expect(enqueueWakeup.mock.calls[1]).toEqual(enqueueWakeup.mock.calls[0]);
+  }
+  expect(journal()).toHaveLength(0);
+  expect(ask).toHaveBeenCalledOnce();
+  expect(enqueueWakeup).toHaveBeenCalledTimes(retry ? 2 : 1);
+  expect(enqueueWakeup).toHaveBeenLastCalledWith(expect.objectContaining({
+    kind: 'APPROVAL_SETTLED', payload: expect.objectContaining({ receipt: r, data: expect.objectContaining({ sourceNoteId: 5 }) }),
+  }));
 });
 
 // Exercise the actual relay transactions with persisted JSON and a fresh case read on every call.
@@ -131,6 +218,7 @@ function watchFixture() {
       if (sql.startsWith('INSERT INTO watches')) states.set(String(params[0]), 'OPEN');
       else if (sql.startsWith('UPDATE watches SET status=')) states.set(String(params[2]), String(params[0]));
       else if (sql.startsWith('UPDATE watches SET watch_json=')) expect(states.get(String(params[1]))).toBe('OPEN');
+      else if (sql.startsWith('UPDATE cases SET budget_json=')) row.budget_json = String(params[0]);
       else if (sql.startsWith('UPDATE cases SET watches_json=')) {
         Object.assign(row, { watches_json: params[0], status: params[1], due_at: params[2] });
       } else if (sql.startsWith('INSERT INTO inbox_wakeups')) {
@@ -145,14 +233,37 @@ function watchFixture() {
   const match = (id: string, others: string[] = []) => store.satisfyWatch('task', id, {
     kind: 'WATCH_MATCH', dedupKey: 'event-' + id, payload: { source: 'watch', summary: 'result ' + id, data: { speakerId: bob.speakerId } },
   }, others);
-  return { store, states, messages, match, watches: () => JSON.parse(String(row.watches_json)) as CaseWatch[] };
+  return { store, states, messages, match, budget: () => JSON.parse(row.budget_json), watches: () => JSON.parse(String(row.watches_json)) as CaseWatch[] };
 }
+
+it('keeps the pending plan in the case budget across other budget updates', async () => {
+  const { store, budget } = watchFixture();
+  const planState = { active: true, pendingPlanId: 'D-1234ABCD' };
+  await store.setPlanState('task', planState);
+  await store.recordRejectedDigest('task', 'request', 'change scope');
+  await store.resetReviewCycle('task');
+  expect(budget()).toMatchObject({ planState, rejectedDigests: { request: 'change scope' } });
+  await store.setPlanState('task', undefined);
+  expect(budget()).not.toHaveProperty('planState');
+  expect(budget().rejectedDigests).toEqual({ request: 'change scope' });
+});
 
 function timer(watchId: string, mode?: 'all' | 'any'): CaseWatch {
   return { watchId, kind: 'timer', targetId: watchId, createdAt: new Date().toISOString(),
     timeoutAt: new Date(Date.now() + 30000).toISOString(), metadata: { speakerId: alice.speakerId },
     ...(mode && { barrier: { groupId: 'group', mode } }) };
 }
+
+it('keeps each sealed plan bound to its own watch when the same event satisfies several registrations', async () => {
+  const { store, match, messages } = watchFixture();
+  const watches = ['D-1234ABCD', 'D-5678ABCD', undefined].map((approvedPlanId, i) => ({
+    ...timer('w' + i), targetId: '10', metadata: { speakerId: alice.speakerId, approvedPlanId },
+  }));
+  expect(await store.registerWatches('task', watches)).toEqual(['w0', 'w1', 'w2']);
+  await match('w0', ['w1', 'w2']);
+  const plans = [...messages.values()].map(row => JSON.parse(String(row.payload_json)).approvedPlanId);
+  expect(plans).toEqual(['D-1234ABCD', 'D-5678ABCD', undefined]);
+});
 
 it('waits for all across transactions, preserves each result and leaves independent watches open', async () => {
   const { store, match, states, messages, watches } = watchFixture();

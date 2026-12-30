@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { DeepSeekHarness, type RunResult } from '@deepseek-ai/dsh-sdk-client';
+import { DeepSeekHarness, type DeepSeekHarnessOptions, type RunResult, type SdkUserQuestionRequest, type SdkUserQuestionResult } from '@deepseek-ai/dsh-sdk-client';
 import { installProfile } from '../../../colleague/profile.js';
 import {
   SessionStore,
@@ -20,6 +20,7 @@ import {
   assertZeroExternalSecrets,
   buildColleagueRuntimeProfile,
   buildZone2RuntimeEnv,
+  scrubLabProcessEnv,
   createSafeApprovalRequestHandler,
   isDshSessionNotFoundError,
   normalizeDshTurnError,
@@ -39,6 +40,7 @@ export interface RuntimeHarnessLike {
 }
 
 export interface RuntimeServerOptions {
+  onUserQuestion?: DeepSeekHarnessOptions['onUserQuestion'];
   env?: NodeJS.ProcessEnv;
   input?: Readable;
   output?: Writable;
@@ -123,6 +125,7 @@ function defaultCreateHarness(
   spec: ColleagueRuntimeProfileSpec,
   launch: Parameters<NonNullable<RuntimeServerOptions['createHarness']>>[1],
   eligible: () => Promise<boolean>,
+  askUserQuestion: NonNullable<DeepSeekHarnessOptions['onUserQuestion']>,
   maxTokens = 8192,
 ): RuntimeHarnessLike {
   const harness = new DeepSeekHarness({
@@ -132,14 +135,14 @@ function defaultCreateHarness(
     processCwd: spec.processCwd,
     cwd: spec.logicalCwd,
     patches: launch.patches,
-    env: launch.env,
+    env: { ...scrubLabProcessEnv(launch.env), PATH: launch.env.PATH },
     provider: spec.modelProvider,
     model: spec.modelName,
     maxTokens,
     initializeTimeoutMs: 20_000,
     disposeEofGraceMs: 15_000,
     approvalRequests: true,
-    onUserQuestion: async () => ({ cancelled: true }),
+    onUserQuestion: askUserQuestion,
   });
   harness.client.start();
   harness.client.onRequest(createSafeApprovalRequestHandler(eligible));
@@ -165,7 +168,8 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
   const safeEnv = buildZone2RuntimeEnv(env);
   const ownedRoot = realpathSync(mkdtempSync(join(base, 'detent-rt-')));
   const sessionHome = options.sessionHome ?? join(ownedRoot, 'home');
-  const dshHome = options.isolationDriver ? join(ownedRoot, 'dsh') : options.lab ? safeEnv.DSH_HOME! : sessionHome;
+  const profileHome = options.lab ? safeEnv.DSH_HOME! : sessionHome;
+  const dshHome = options.isolationDriver ? join(ownedRoot, 'dsh') : profileHome;
   const plugins = join(ownedRoot, 'plugins');
   mkdirSync(sessionHome, { recursive: true, mode: 0o700 });
   mkdirSync(plugins, { recursive: true, mode: 0o700 });
@@ -208,6 +212,39 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
     return allowed && !closing && check === activeTurnCheck && await check();
   };
 
+  const questions = new Map<string, (answer: SdkUserQuestionResult) => void>();
+  let planReviewCancelled = false;
+  const forwardQuestion = (request: SdkUserQuestionRequest, signal: AbortSignal) => {
+    const id = randomUUID();
+    return new Promise<SdkUserQuestionResult>(resolveAnswer => {
+      const cancel = () => questions.get(id)?.({ cancelled: true });
+      const timer = setTimeout(cancel, 30_000);
+      questions.set(id, answer => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', cancel);
+        questions.delete(id);
+        resolveAnswer(answer);
+      });
+      signal.addEventListener('abort', cancel, { once: true });
+      writeMessage({ jsonrpc: '2.0', id, method: 'runtime/user-question',
+        params: { request } });
+    });
+  };
+
+  const askUserQuestion: NonNullable<DeepSeekHarnessOptions['onUserQuestion']> = async (request, context) => {
+    if (!await isApprovalEligible() || context.signal.aborted) return { cancelled: true };
+    // The optional presentation intent can repeat option labels and localized detail.
+    const items: SdkUserQuestionRequest['questions'] = JSON.parse(JSON.stringify(request.questions,
+      (_key, value: unknown) => typeof value === 'string' ? redactSecrets(value, secrets) : value));
+    const safe = { requestId: request.requestId, sessionId: request.sessionId, questions: items };
+    let answer: SdkUserQuestionResult = { cancelled: true };
+    if (options.onUserQuestion) answer = await options.onUserQuestion(safe, context);
+    else if (options.lab) answer = await forwardQuestion(safe, context.signal);
+    if ('cancelled' in answer && answer.cancelled === true && items.some(item => item.id === 'plan-review'))
+      planReviewCancelled = true;
+    return answer;
+  };
+
   const ensureHarness = async (): Promise<RuntimeHarnessLike> => {
     if (closing) throw Error('RUNTIME_CLOSING');
     if (!harness) {
@@ -243,7 +280,7 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
       const launch = { sessionHome, dshHome, plugins, env: safeEnv, dshBin: isolation?.dshBin ?? options.dshBin, patches };
       harness = options.createHarness
         ? options.createHarness(spec, launch)
-        : defaultCreateHarness(spec, launch, isApprovalEligible, options.lab?.maxTokens);
+        : defaultCreateHarness(spec, launch, isApprovalEligible, askUserQuestion, options.lab?.maxTokens);
     }
     if (!started) {
       await harness.start();
@@ -262,6 +299,7 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
     closing = true;
     try {
       for (const finish of checks.values()) finish(false);
+      for (const finish of questions.values()) finish({ cancelled: true });
       await harness?.close();
     } finally {
       rl.close();
@@ -323,9 +361,8 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
             throw new ExecutionError('INVALID_PARAMS', 'sessionId, deliveryId, and input are required');
           }
           const partition = isPartitionKey(params.partition) ? params.partition : undefined;
-          const sessionKey = typeof params.sessionKey === 'string' && params.sessionKey.trim()
-            ? params.sessionKey.trim()
-            : partition ? computeSessionKey(partition) : sessionId;
+          const suppliedKey = typeof params.sessionKey === 'string' && params.sessionKey.trim();
+          const sessionKey = suppliedKey || (partition ? computeSessionKey(partition) : sessionId);
           const dshMessageId = typeof params.dshMessageId === 'string' && params.dshMessageId.trim()
             ? params.dshMessageId.trim()
             : stableMessageId(sessionId, deliveryId);
@@ -345,6 +382,7 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
               const turnEpoch = activeEpoch;
               activeTurnCheck = () => sessionStore.verifyLease(sessionKey, writerOwner, turnEpoch);
               try {
+                planReviewCancelled = false;
                 runResult = await rt.run(payload, { sessionId: sid });
               } catch (error) {
                 throw normalizeDshTurnError(error);
@@ -382,12 +420,10 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
             return;
           }
           if (!runResult) throw new ExecutionError('RUN_MISSING_RESULT', 'Runtime harness returned no result');
-          const rawOutcome = outcomeFromRunResult(runResult);
-          const outcome = rawOutcome.kind === 'completed' || rawOutcome.kind === 'waiting'
-            ? { ...rawOutcome, body: redactSecrets(rawOutcome.body, secrets) }
-            : rawOutcome.kind === 'blocked' && rawOutcome.body !== undefined
-              ? { ...rawOutcome, body: redactSecrets(rawOutcome.body, secrets) }
-              : rawOutcome;
+          const rawOutcome = outcomeFromRunResult(runResult, planReviewCancelled && runResult.finishReason === 'completed'
+            ? { waitId: 'plan-review', kind: 'approval' } : undefined);
+          const outcome = 'body' in rawOutcome && rawOutcome.body !== undefined
+            ? { ...rawOutcome, body: redactSecrets(rawOutcome.body, secrets) } : rawOutcome;
           writeMessage({
             jsonrpc: '2.0',
             id,
@@ -479,6 +515,14 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
       checks.get(parsed.id)!(parsed.result === true);
       return;
     }
+    if (parsed?.jsonrpc === '2.0' && typeof parsed.id === 'string' && questions.has(parsed.id)) {
+      const value = parsed.result;
+      questions.get(parsed.id)!(value && typeof value === 'object' && 'answers' in value && Array.isArray(value.answers)
+        ? { answers: value.answers } : { cancelled: true });
+      return;
+    }
+    // The question or eligibility check may already have timed out or been cancelled.
+    if (typeof parsed === 'object' && !('method' in parsed) && ('result' in parsed || 'error' in parsed)) return;
     // Lab cancellation must be able to close a harness while its turn is still running.
     if (options.lab && parsed.method === 'runtime/close') {
       void handleRequest(parsed);

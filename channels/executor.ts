@@ -4,7 +4,7 @@ import type { HubActivationApproval } from './approvals.ts';
 
 export function createRemoteGatewayClient(baseUrl: string, token: string, send = fetch): GatewayService {
   const root = URL.parse(baseUrl);
-  if (!root || root.username || root.password || /[?#]/.test(baseUrl) || !(root.protocol === 'https:' ||
+  if (!root || baseUrl.includes('?') || baseUrl.includes('#') || root.username || root.password || root.search || root.hash || !(root.protocol === 'https:' ||
       root.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(root.hostname)))
     throw Error('INVALID_GATEWAY_URL');
   if (token.trim().length < 32 || /[\r\n]/.test(token)) throw Error('INVALID_GATEWAY_TOKEN');
@@ -20,7 +20,7 @@ export function createRemoteGatewayClient(baseUrl: string, token: string, send =
       if (res.status === 403) throw Error('FORBIDDEN');
       if (['WRONG_THREAD', 'INELIGIBLE', 'UNVERIFIED_DECISION', 'ALREADY_AUTHORIZED', 'ALREADY_REJECTED', 'STALE_PROPOSAL',
         'POLICY_NOT_DELEGATED', 'BUDGET_EXCEEDED', 'POLICY_CHANGED', 'EXPIRED', 'INVALID_BINDING', 'DUPLICATE_APPROVER',
-        'PROTECTION_HELD'].includes(data?.code))
+        'PROTECTION_HELD', 'STALE_PROTECTION_EPOCH'].includes(data?.code))
         throw Error(data.code);
       throw Error('GATEWAY_UNAVAILABLE');
     }
@@ -40,6 +40,7 @@ export function createRemoteGatewayClient(baseUrl: string, token: string, send =
     rejectVote: (...args) => call('rejectVote', args),
     authorizeVote: (...args) => call('authorizeVote', args),
     authorizeByPolicy: (...args) => call('authorizeByPolicy', args),
+    authorizeAutoReview: (...args) => call('authorizeAutoReview', args),
     commit: (...args) => call('commit', args),
     receipt: (...args) => call('receipt', args),
     reconcile: (...args) => call('reconcile', args),

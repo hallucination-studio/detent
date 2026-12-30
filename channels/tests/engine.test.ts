@@ -10,6 +10,11 @@ import { commitOnce, createChannelEngine, isCaseUnattendedBudgetAllowed, settleP
 import { createRemoteGatewayClient } from '../executor.ts';
 import { owner, proposal, receipt } from './fixtures.ts';
 
+it.each(['?', '#'])('rejects a gateway URL ending in %s', delimiter => {
+  expect(() => createRemoteGatewayClient('https://gateway.example/' + delimiter, crypto.randomUUID()))
+    .toThrow('INVALID_GATEWAY_URL');
+});
+
 function stores() {
   const enqueue = vi.fn();
   const enqueueWakeup = vi.fn<RelayStore['enqueueWakeup']>();
@@ -299,7 +304,7 @@ it('polls each due watch before expiry and times out only the inconclusive sampl
   const satisfyWatch = vi.fn(async () => ({ inserted: true }));
   const relay = {
     listDueOrOverdueWatches: async () => ['finished', 'pending'].map(watchId => ({
-      caseId: 'c', watch: { watchId, createdAt: 'now', kind: 'http_poll' }, timedOut: true,
+      caseId: 'c', watch: { watchId, createdAt: 'now', kind: 'http_poll', metadata: { approvedPlanId: 'D-1234ABCD' } }, timedOut: true,
     })),
     getCase: async () => ({ permissionDomain: owner.permissionDomain, originChannel: owner.channel }),
     satisfyWatch, claimNextWakeup: vi.fn(),
@@ -309,7 +314,8 @@ it('polls each due watch before expiry and times out only the inconclusive sampl
   try {
     expect(await engine.pollWatches()).toBe(2);
     expect(satisfyWatch.mock.calls).toMatchObject([
-      ['c', 'finished', { kind: 'WATCH_MATCH' }], ['c', 'pending', { kind: 'OVERDUE_POLL' }],
+      ['c', 'finished', { kind: 'WATCH_MATCH', payload: { approvedPlanId: 'D-1234ABCD' } }],
+      ['c', 'pending', { kind: 'OVERDUE_POLL', payload: { approvedPlanId: 'D-1234ABCD' } }],
     ]);
   } finally { await engine.close(); }
 });

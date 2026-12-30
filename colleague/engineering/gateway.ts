@@ -3,11 +3,13 @@ import { closeSync, constants, fstatSync, ftruncateSync, lstatSync, mkdirSync, o
   realpathSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
-import { defineTool, isPlainJsonRecord, type InferValue } from '@deepseek-ai/dsh-tools';
+import { defineTool, isPlainJsonRecord, type InferValue, type ToolRunContext } from '@deepseek-ai/dsh-tools';
 
 export const DETENT_GATEWAY_TOOL_NAMES = [
   'detent_services', 'detent_http', 'detent_git', 'detent_ssh', 'detent_sql', 'detent_cli', 'detent_proposal', 'detent_watch',
 ] as const;
+
+export const COLLEAGUE_GATEWAY_TOOL_NAMES = [...DETENT_GATEWAY_TOOL_NAMES, 'enter_plan_mode'] as const;
 
 type Json = InferValue<{ type: 'json' }>;
 type Fields = Record<string, unknown>;
@@ -213,6 +215,23 @@ function normalizeMaps(fields: Fields) {
   return result;
 }
 
+function splitPathQuery(rawPath: string, query?: Json): { path: string; query?: Record<string, Json> } {
+  const q = rawPath.indexOf('?');
+  if (q < 0) {
+    if (query === undefined) return { path: rawPath };
+    requireInput(isPlainJsonRecord(query));
+    return { path: rawPath, query };
+  }
+  const path = rawPath.slice(0, q);
+  const merged: Record<string, Json> = {};
+  for (const [k, v] of new URLSearchParams(rawPath.slice(q + 1))) merged[k] = v;
+  if (query !== undefined) {
+    requireInput(isPlainJsonRecord(query));
+    Object.assign(merged, query);
+  }
+  return { path, ...(Object.keys(merged).length > 0 || query !== undefined ? { query: merged } : {}) };
+}
+
 function gated(result: Fields) {
   const { outcome, tier, proposal, receipt, autoApproved } = result;
   const p = isPlainJsonRecord(proposal) ? proposal : {};
@@ -249,12 +268,14 @@ const string = { type: 'string' } as const;
 const required = { ...string, required: true } as const;
 const strings = { type: 'array', items: string } as const;
 const map = { type: 'object', additionalProperties: true } as const;
-const readOnly = { type: 'boolean', description: 'Read-only intent. The gateway independently decides authorization.' } as const;
+const readOnly = { type: 'boolean', description: 'Set true for read-only SSH/HTTP/CLI inspection commands so eligible reads execute as AUTO. The gateway independently decides authorization.' } as const;
 const metaSchema = { type: 'object', additionalProperties: false, properties: {
-  summary: string, project: { ...string, description: 'Governance project name from context.json hub.projects, not a numeric repo ID.' },
-  environment: string, targetScope: string, rollbackHint: string, idempotencyKey: string,
-  precheck: { ...map, description: 'See detent schema meta for the pre-dispatch check.' },
-  reconcile: { ...map, description: 'See detent schema meta for the readback specification.' },
+  summary: string,
+  project: { ...string, description: 'Governance project name from context hub.projects (routes GATED proposals to project owners unless environment is set), not a numeric repo ID.' },
+  environment: { ...string, description: 'Target governance environment from hub.projects.<name>.environments (routes GATED proposals to that environment\'s owners).' },
+  targetScope: string, rollbackHint: string, idempotencyKey: string,
+  precheck: { ...map, description: 'Pre-dispatch check (query via detent_services({ schema: "meta" })).' },
+  reconcile: { ...map, description: 'Readback specification (query via detent_services({ schema: "meta" })).' },
 } } as const;
 const outputFile = { ...string, description: 'Save a successful download under lab.workspace or lab.tmpDir. Defaults responseMode to base64.' } as const;
 const id = { oneOf: [string, { type: 'integer' }] } as const;
@@ -264,20 +285,43 @@ const watchSchema = { type: 'object', additionalProperties: false, properties: {
   serviceId: string, projectId: id, repo: id, targetKind: { ...string, enum: ['pipeline_id', 'ref', 'sha'] },
   targetSha: string, path: string, query: map, headers: map, statusPath: string, terminalStatuses: strings,
   expectedValue: { type: 'json' }, timeoutSeconds: { type: 'integer' },
+  waitSeconds: { type: 'integer', description: 'Optional inline wait in seconds (0-15, default 0), ignored when pending proposals await turn exit.' },
   barrier: { type: 'object', additionalProperties: false, properties: {
     groupId: required, mode: { ...required, enum: ['all', 'any'] },
   } }, metadata: map,
 } } as const;
 
+function planMode(ctx: Context) {
+  return (ctx as { get?(name: string): {
+    get?(agent: unknown): { active: boolean; pending?: boolean };
+    set(agent: unknown, active: boolean): unknown;
+  } | undefined }).get?.('planMode');
+}
+
+function isPlanModeActive(ctx: Context, exec: ToolRunContext) {
+  const state = exec.agent && planMode(ctx)?.get?.(exec.agent);
+  return Boolean(state?.active || state?.pending === true);
+}
+
+const readOnlyDenial = { outcome: 'denied', tier: 'DENY', error: 'PLAN_MODE_READ_ONLY' } as const;
+
 export const inject = ['tools'];
 export function apply(ctx: Context) {
   ctx.tools.register(defineTool({
     name: 'detent_services', host: 'independent', output,
-    description: 'List approved services visible to this session (kind, canWrite, provider, apiPathPrefix, readCommandPrefixes, readSubcommands) and the session readMark (lastReadAt, pendingProposalIds, lastConfirmedProposalId).',
-    parameters: { includeReadMark: { type: 'boolean', description: 'Include session read-mark and pending proposals (default true).' } },
+    description: 'Inspect session readMark (lastReadAt, pendingProposalIds, lastConfirmedProposalId), live contract JSON Schema (/v1/schema), or approved services.',
+    parameters: {
+      includeReadMark: { type: 'boolean', description: 'Include session read-mark and pending proposals (default true when schema is omitted).' },
+      schema: { ...string, enum: ['governance', 'meta', 'watch', 'request'], description: 'Fetch live JSON Schema section for governance.yaml, meta, watch, or request.' },
+    },
     isConcurrencySafe: () => true,
-    execute({ includeReadMark }, exec) {
+    execute({ includeReadMark, schema }, exec) {
       return gateway(exec.signal, async send => {
+        if (schema !== undefined) {
+          const all = await send('/v1/schema');
+          requireInput(isPlainJsonRecord(all) && schema in all, 'GATEWAY_REQUEST_FAILED');
+          return { schema: all[schema], ...(includeReadMark === true && { readMark: await send('/v1/read-mark') }) };
+        }
         const services = await send('/v1/services');
         return { services, ...(includeReadMark !== false && { readMark: await send('/v1/read-mark') }) };
       });
@@ -288,7 +332,7 @@ export function apply(ctx: Context) {
     description: 'Send an HTTP request through an approved service. Use body or multipart. File paths are relative to lab.workspace.',
     parameters: {
       serviceId: required, method: { ...required, enum: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'] },
-      path: { ...required, description: 'Start with /. Put parameters in query, omit ?k=v.' },
+      path: { ...required, description: 'Start with /. Put parameters in query.' },
       query: map, headers: map, body: { type: 'json' }, contentType: string,
       multipart: { type: 'array', items: { type: 'object', additionalProperties: false, properties: {
         name: required, value: string, filePath: string, filename: string, contentType: string,
@@ -297,22 +341,24 @@ export function apply(ctx: Context) {
     },
     isConcurrencySafe: args => Boolean(args && typeof args === 'object' && (args.readOnly === true ||
       ['GET', 'HEAD'].includes(String(args.method ?? '').toUpperCase()))),
-    execute({ serviceId, method, path, query, headers, body, contentType, multipart: parts, responseMode, outputFile, readOnly, meta }, exec) {
+    async execute({ serviceId, method, path, query, headers, body, contentType, multipart: parts, responseMode, outputFile, readOnly, meta }, exec) {
+      if ((method !== 'GET' && method !== 'HEAD' || readOnly === false || outputFile !== undefined) && isPlanModeActive(ctx, exec)) return readOnlyDenial;
       return gateway(exec.signal, send => {
         requireInput(path.startsWith('/') && (!parts || (body === undefined && contentType === undefined)));
-        return dispatch(send, { carrier: 'http', serviceId, method, path, query, headers, body, contentType,
+        const split = splitPathQuery(path, query);
+        return dispatch(send, { carrier: 'http', serviceId, method, path: split.path, query: split.query, headers, body, contentType,
           multipart: parts && multipart(parts), responseMode, readOnly }, meta, outputFile);
       });
     },
   }));
   ctx.tools.register(defineTool({
     name: 'detent_git', host: 'independent', output,
-    description: 'Dispatch a Git service action. responseMode and outputFile apply only to api_get.',
+    description: 'Dispatch a Git service action. Pass numeric repo projectId or full namespace/slug (from repoSnapshots). responseMode and outputFile apply only to api_get.',
     parameters: {
       serviceId: required, action: { ...required, enum: ['api_get', 'create_branch', 'push_files', 'open_mr', 'update_mr',
         'merge_mr', 'create_tag', 'create_release', 'trigger_pipeline', 'retry_pipeline', 'configure_webhook', 'create_project', 'delete_branch'] },
       params: { ...map, required: true, description: [
-        'api_get {path (relative to service apiPathPrefix, omit /api/v4), query?, repo?}',
+        'api_get {path ("/projects/42/..." under service apiPathPrefix, omit /api/v4), query?, repo?}',
         'create_branch {repo, branch, ref}',
         'push_files {repo, branch, baseSha, commitMessage, changes: [{path, content (string|null), encoding?, mode?}], force?}',
         'open_mr {repo, sourceBranch, targetBranch, title, description?}',
@@ -326,10 +372,19 @@ export function apply(ctx: Context) {
       responseMode: { ...string, enum: ['auto', 'json', 'text', 'base64'] }, outputFile, meta: metaSchema,
     },
     isConcurrencySafe: args => Boolean(args && typeof args === 'object' && args.action === 'api_get'),
-    execute({ serviceId, action, params, responseMode, outputFile, meta }, exec) {
+    async execute({ serviceId, action, params, responseMode, outputFile, meta }, exec) {
+      if ((action !== 'api_get' || outputFile !== undefined) && isPlanModeActive(ctx, exec)) return readOnlyDenial;
       return gateway(exec.signal, send => {
         requireInput(action === 'api_get' || (responseMode === undefined && outputFile === undefined && params.responseMode === undefined));
         requireInput(responseMode === undefined || params.responseMode === undefined);
+        if (action === 'api_get' && typeof params.path === 'string') {
+          const trimmed = params.path.trim();
+          if (trimmed) {
+            const normalized = trimmed.startsWith('/') ? trimmed : '/' + trimmed;
+            const split = splitPathQuery(normalized, params.query);
+            params = { ...params, path: split.path, ...(split.query !== undefined ? { query: split.query } : {}) };
+          }
+        }
         return dispatch(send, { ...params, carrier: 'git', serviceId, action, responseMode: responseMode ?? params.responseMode }, meta, outputFile);
       });
     },
@@ -340,7 +395,8 @@ export function apply(ctx: Context) {
     parameters: { serviceId: required, command: required, targetHost: string, assetId: string, account: string,
       mintParams: map, stdin: string, readOnly, meta: metaSchema },
     isConcurrencySafe: args => Boolean(args && typeof args === 'object' && args.readOnly === true),
-    execute({ serviceId, command, targetHost, assetId, account, mintParams, stdin, readOnly, meta }, exec) {
+    async execute({ serviceId, command, targetHost, assetId, account, mintParams, stdin, readOnly, meta }, exec) {
+      if ((readOnly !== true || stdin !== undefined) && isPlanModeActive(ctx, exec)) return readOnlyDenial;
       return gateway(exec.signal, send => dispatch(send, {
         carrier: 'ssh', serviceId, command, targetHost, assetId, account, mintParams, stdin, readOnly,
       }, meta));
@@ -362,7 +418,8 @@ export function apply(ctx: Context) {
     parameters: { serviceId: required, args: { ...strings, required: true }, env: map, cwd: string, bundleDir: string,
       stdin: string, readOnly, meta: metaSchema },
     isConcurrencySafe: args => Boolean(args && typeof args === 'object' && args.readOnly === true),
-    execute({ serviceId, args, env, cwd, bundleDir, stdin, readOnly, meta }, exec) {
+    async execute({ serviceId, args, env, cwd, bundleDir, stdin, readOnly, meta }, exec) {
+      if ((readOnly !== true || stdin !== undefined || Object.keys(env ?? {}).length) && isPlanModeActive(ctx, exec)) return readOnlyDenial;
       return gateway(exec.signal, send => dispatch(send, {
         carrier: 'cli', serviceId, args, env, cwd, stdin, readOnly, bundle: bundleDir === undefined ? undefined : bundle(bundleDir),
       }, meta));
@@ -385,7 +442,7 @@ export function apply(ctx: Context) {
   }));
   ctx.tools.register(defineTool({
     name: 'detent_watch', host: 'independent', output,
-    description: 'Register, list or cancel gitlab_mr, gitlab_pipeline, http_poll or timer watches. These automatically wake and resume this session when external state converges after the turn exits. Add combines watch and watches.',
+    description: 'Add, list or cancel gitlab_mr, gitlab_pipeline, http_poll or timer watches. The add action combines watch and watches, checks live state once by default and returns terminal data if settled. Optional waitSeconds (0-15, default 0) is ignored when pending proposals await turn exit. Otherwise it registers { watchId } to wake and resume this session asynchronously after turn exit.',
     parameters: { action: { ...required, enum: ['add', 'list', 'cancel'] }, watch: watchSchema,
       watches: { type: 'array', items: watchSchema }, watchId: { ...string, description: 'Required for cancel.' } },
     isConcurrencySafe: args => Boolean(args && typeof args === 'object' && args.action === 'list'),
@@ -398,6 +455,32 @@ export function apply(ctx: Context) {
         }
         return send('/v1/watches', 'POST', { watches: (watch ? [watch, ...watches] : watches).map(normalizeMaps) });
       });
+    },
+  }));
+  ctx.tools.register(defineTool({
+    name: 'enter_plan_mode', host: 'independent',
+    description: 'Enter read-only planning for a requested plan or a major decision. Submit the complete plan with exit_plan_mode.',
+    parameters: { reason: { type: 'string', description: 'Why the implementation needs review first.' } },
+    output: {
+      schema: { type: 'object', additionalProperties: false, properties: {
+        status: required, planMode: { type: 'boolean', required: true },
+      } },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+    },
+    async execute(_args, exec) {
+      const agent = exec.agent;
+      const header = agent?.session?.header;
+      if (!agent || (agent.options as { subagentDepth?: number })?.subagentDepth ||
+          header?.delegationDepth || header?.origin === 'subagent') return { status: 'denied', planMode: false };
+      const mode = planMode(ctx);
+      if (!mode) return { status: 'error', planMode: false };
+      if (process.env.DETENT_GATEWAY_URL !== undefined || process.env.DETENT_GATEWAY_TOKEN !== undefined) {
+        const res = await gateway(exec.signal, send => send('/v1/plan-mode', 'POST', { active: true }));
+        if (!isPlainJsonRecord(res) || 'status' in res || res.ok !== true || res.planMode !== true)
+          return { status: 'error', planMode: false };
+      }
+      mode.set(agent, true);
+      return { status: 'ok', planMode: true };
     },
   }));
 }

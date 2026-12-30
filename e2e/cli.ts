@@ -9,6 +9,7 @@ import { acquireE2eRunLock, captureKernelFreeze, assertKernelUnchanged, stageIso
 import { LocalDetent, type Suite } from './harness/local-detent.ts';
 import { cache, configuration, Stack } from './harness/stack.ts';
 import { Verifier } from './harness/verifier.ts';
+import { startWebhookMux } from './harness/webhook-mux.ts';
 
 export async function run(stack:Stack,selection:string) {
   const manifest = cache + '/freeze.sha256';
@@ -38,52 +39,83 @@ export async function run(stack:Stack,selection:string) {
   try {
     verifyFreeze();
     await stack.preflight();
-    const suites:Suite[] = ['order_api','quota_ledger'];
-    for (const name of suites) {
-      if (selection !== 'all' && selection !== name) continue;
-      verifyFreeze();
-      const h = new LocalDetent(stack,name);
-      const v = new Verifier(h);
-      let failed = false;
-      activeSuite = name;
-      console.log('Starting',name,h.group);
-      try {
-        await h.start();
-        if (name === 'order_api') await orderApi(v);
-        else await quotaLedger(v);
-        await v.step('engineeringInterventions',async () => {
-          humanEngineeringInterventions += await v.engineeringInterventions();
-          if (humanEngineeringInterventions) throw Error('Unexpected engineering pushes in GitLab audit');
-        },120_000);
-      } catch (error) {
-        failed = true;
-        activeStep = v.currentStep;
+    const selected = (['order_api','quota_ledger'] as const).filter(name => selection === 'all' || selection === name);
+    const mux = selected.length > 1 && stack.c?.ports?.LOCAL_WEBHOOK
+      ? await startWebhookMux(stack.c.ports.LOCAL_WEBHOOK, stack.c.remote ? '127.0.0.1' : '0.0.0.0') : undefined;
+    try {
+      const outcomes = await Promise.all(selected.map(async (name): Promise<{
+        name: Suite; group: string; checks: object[]; interventions: number;
+        error?: unknown; failedStep?: string; failureDump?: string; freezeViolation?: string;
+      }> => {
+        verifyFreeze();
+        const h = new LocalDetent(stack, name, mux);
+        const v = new Verifier(h);
+        let failed = false;
+        let stepAtFailure: string | undefined;
+        let suiteDump: string | undefined;
+        let suiteFreezeViolation: string | undefined;
+        let interventions = 0;
+        let suiteError: unknown;
+        console.log('Starting', name, h.group);
         try {
-          failureDump = await h.dumpFailure(v,error);
-          console.error('Failure dump saved to',failureDump);
-        } catch (captureError) {
-          console.error('Failure dump could not be saved',captureError);
+          await h.start();
+          if (name === 'order_api') await orderApi(v);
+          else await quotaLedger(v);
+          await v.step('engineeringInterventions', async () => {
+            interventions = await v.engineeringInterventions();
+            if (interventions) throw Error('Unexpected engineering pushes in GitLab audit');
+          }, 120_000);
+        } catch (error) {
+          failed = true;
+          suiteError = error;
+          stepAtFailure = v.currentStep;
+          try {
+            suiteDump = await h.dumpFailure(v, error);
+            console.error('Failure dump saved to', suiteDump);
+          } catch (captureError) {
+            console.error('Failure dump could not be saved', captureError);
+          }
+        } finally {
+          if (!failed) stepAtFailure = 'cleanup';
+          let pendingCleanupError: unknown;
+          try {
+            await h.close({ keepRemote: failed && process.env.E2E_KEEP_ON_FAILURE === '1' });
+          } catch (cleanupError) {
+            if (failed) console.error('Cleanup also failed', cleanupError);
+            else pendingCleanupError = cleanupError;
+          }
+          try { verifyFreeze(); }
+          catch (freezeError) {
+            if (!failed && pendingCleanupError === undefined) suiteError = freezeError;
+            else {
+              suiteFreezeViolation = freezeError instanceof Error ? freezeError.message : String(freezeError);
+              console.error('Freeze verification also failed', freezeError);
+            }
+          }
+          if (!suiteError && pendingCleanupError !== undefined) suiteError = pendingCleanupError;
         }
-        throw error;
-      } finally {
-        externalChecks.push({name,group:h.group,checks:v.checks});
-        if (!failed) activeStep = 'cleanup';
-        let pendingCleanupError: unknown;
-        try {
-          await h.close({keepRemote:failed && process.env.E2E_KEEP_ON_FAILURE === '1'});
-        } catch (cleanupError) {
-          if (failed) console.error('Cleanup also failed',cleanupError);
-          else pendingCleanupError = cleanupError;
-        }
-        try { verifyFreeze(); }
-        catch (freezeError) {
-          if (!failed && pendingCleanupError === undefined) throw freezeError;
-          freezeViolation = freezeError instanceof Error ? freezeError.message : String(freezeError);
-          console.error('Freeze verification also failed',freezeError);
-        }
-        if (pendingCleanupError !== undefined) throw pendingCleanupError;
+        return {
+          name, group: h.group, checks: v.checks, interventions,
+          ...(suiteError !== undefined && { error: suiteError }),
+          ...(suiteError !== undefined && stepAtFailure && { failedStep: stepAtFailure }),
+          ...(suiteDump && { failureDump: suiteDump }),
+          ...(suiteFreezeViolation && { freezeViolation: suiteFreezeViolation }),
+        };
+      }));
+      for (const item of outcomes) {
+        externalChecks.push({ name: item.name, group: item.group, checks: item.checks });
+        humanEngineeringInterventions += item.interventions;
+        if (item.freezeViolation && !freezeViolation) freezeViolation = item.freezeViolation;
       }
-      activeSuite = activeStep = undefined;
+      const firstFailed = outcomes.find(item => item.error !== undefined);
+      if (firstFailed) {
+        activeSuite = firstFailed.name;
+        activeStep = firstFailed.failedStep;
+        failureDump = firstFailed.failureDump;
+        throw firstFailed.error;
+      }
+    } finally {
+      await mux?.close();
     }
     const diff = verifyFreeze();
     save({status:'passed',platformLocAdded:diff.addedLoc,platformLocDeleted:diff.deletedLoc,humanEngineeringInterventions});

@@ -6,7 +6,7 @@ import {
   DeliveryOutbox, MysqlSealStore, MysqlWebhookInbox, ReconcileQueue, ScheduleFireStore, SessionWriterLeaseStore,
 } from '../../executor/relay/control-plane.ts';
 import { assertSupportedDriver } from '../../runtime/src/index.ts';
-import { classification, visible, type ActionProposal, type ExecutionReceipt, type GatewayDispatchResult, type Partition } from '../../executor/contracts.ts';
+import { classification, visible, type ActionProposal, type ExecutionReceipt, type GatewayDispatchResult, type Partition, type WakeupPayload } from '../../executor/contracts.ts';
 import { renderApprovalCard, renderReceiptCard } from '../../executor/cards.ts';
 import { listen, equal } from '../../executor/server.ts';
 import { canonical, digest, Seals } from '../../executor/seal.ts';
@@ -14,7 +14,7 @@ import { assemble, isMalformedDecisionAttempt, MALFORMED_DECISION_HINT, parseDec
 import { signedInteractionPayload, type SignedInteractionEnvelope } from '../approvals.ts';
 import { caseIdentity, Colleague, partition } from '../colleague.ts';
 import { channelArtifacts, configuration, controlDatabase, createGovernanceRepoAccessCheck, createKeyringRepoResolver,
-  openChannelHub, remoteGateway, setting } from '../config.ts';
+  jevConfiguration, openChannelHub, remoteGateway, setting } from '../config.ts';
 import { settleProposalAndContinue, acceptsUnattended, caseOwner, commitOnce, createChannelEngine, tryDelegatedAutoApprove, wakeupPrompt } from '../engine.ts';
 import { startScheduler, type SchedulerOptions } from '../scheduler.ts';
 import { ingestGenericWebhook, loadWebhookSources } from '../webhooks/generic.ts';
@@ -49,8 +49,9 @@ export async function startIm() {
   if (gateway && (!approvalSecret || approvalSecret.length < 32 || approvalSecret === signingSecret ||
       !allowedApprovers.length && !accessCheckUrl)) throw Error('IM_APPROVAL_NOT_CONFIGURED');
   const config = configuration();
+  const jev = jevConfiguration(env);
   const webhookSources = loadWebhookSources(env);
-  const secrets = [config.apiKey, signingSecret, approvalSecret ?? '', cardKey, env.DETENT_EXECUTOR_TOKEN ?? '',
+  const secrets = [config.apiKey, jev?.apiKey ?? '', signingSecret, approvalSecret ?? '', cardKey, env.DETENT_EXECUTOR_TOKEN ?? '',
     ...[...webhookSources.values()].map(spec => spec.secret)];
   const adapter = new WebhookImAdapter({
     channel: env.DETENT_IM_CHANNEL, outboundUrl: setting('DETENT_IM_OUTBOUND_URL'), signingSecret, secrets, accessCheckUrl,
@@ -74,6 +75,7 @@ export async function startIm() {
     onDispatchReceipt: relay && ((p, r, sourceNoteId) => settleProposalAndContinue(p, r,
       { relay, reconcileQueue, sharedThreadSessions, sourceNoteId })),
     historySync, sharedThreadSessions, currentHub: hub.currentHub, resolveProjectConfig: hub.resolveProjectConfig,
+    jev: jev && { ...jev, secrets },
     resolveRepoRemote: createKeyringRepoResolver(env), canAccessRepo: createGovernanceRepoAccessCheck(hub.currentGovernance),
     sessionLeases: control && new SessionWriterLeaseStore(control),
   });
@@ -142,7 +144,7 @@ export async function startIm() {
   }
 
   async function respond(room: Partition, text: string, key: string, record?: CaseRecord,
-    options?: { postUnattendedReply?: boolean; settledProposalId?: string }) {
+    options?: { postUnattendedReply?: boolean; settledProposalId?: string; continuation?: boolean; wakePayload?: WakeupPayload }) {
     const verify = () => verifyRoom(room);
     const check = async () => { if (!await verify()) throw Error('ACCESS_DENIED'); };
     await check();
@@ -151,7 +153,8 @@ export async function startIm() {
     const proposals = new Map<string, Extract<GatewayDispatchResult, { outcome: 'gated' }>>();
     const settle = engine.settleProposalAndContinue;
     try {
-      const answer = await brain.ask(room, text, verify, (id, result) => proposals.set(id, result), undefined, { onMutation });
+      const answer = await brain.ask(room, text, verify, (id, result) => proposals.set(id, result), undefined,
+        { onMutation, continuation: options?.continuation, wakePayload: options?.wakePayload });
       if (proposals.size && !record) record = await relay?.findCaseByIdentity(caseIdentity(room, { sharedThread: sharedThreadSessions }));
       let hidden = false;
       if (gateway) for (const [id, { receipt: dispatched }] of proposals) {
@@ -317,6 +320,7 @@ export async function startIm() {
       const room = caseOwner(record);
       const settled = wake.kind === 'APPROVAL_SETTLED';
       await respond(room, wakeupPrompt(wake.payload), wake.dshMessageId, record, {
+        continuation: true, wakePayload: wake.payload,
         postUnattendedReply: settled ? !!wake.payload.proposalId : !!notifyThread(room),
         settledProposalId: settled ? wake.payload.proposalId : undefined,
       });

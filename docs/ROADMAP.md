@@ -25,6 +25,8 @@ Plan B 用原生 GitLab Release（Tag、Release、Generic Package Registry、Rel
 
 用陌生项目做盲测，另以 `order_api` 保留全生命周期回归。下列是验收场景，具体顺序和操作由 DSH 按现场决定。
 
+新建发布分支、Tag 和 Release 可经 Zone 1 JEV 审查后凭 Clearinghouse 可审计的一次性 `Grant` 执行，自举治理、跨负责人生产变更和紧急止血仍须核实相应负责人的人工决定。
+
 | 场景 | 验收方独立核对 |
 | --- | --- |
 | 自举与接入 | 从 `hub` Issue 起步。核实项目和环境负责人、审批过的治理 MR、Webhook 实际送达、跳板机资产映射。通过 JumpServer 资产 API 核对两个资产 ID，接管存量 Helm、Ansible 仓。 |

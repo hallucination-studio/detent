@@ -10,6 +10,7 @@ import { changeLimit, digest } from '../seal.ts';
 import { jsonBody } from '../server.ts';
 
 const dispatchBody = z.strictObject({ request: gatewayActionRequestSchema, meta: gatewayCallMetaSchema.optional() });
+const planModeBody = z.strictObject({ active: z.boolean() });
 const watchBody = z.strictObject({ watches: z.array(watchSpecSchema).min(1).max(16) });
 const safeIssues = (error: z.ZodError) => error.issues.slice(0, 8).map(issue => ({
   path: issue.path.join('.'),
@@ -33,6 +34,7 @@ export interface GatewayWatchHandler {
 }
 
 export interface GatewayProposalControl {
+  setPlanMode?(owner: Partition, sessionId: string, active: boolean): Promise<void> | void;
   cancel(owner: Partition, sessionId: string, proposalId: string): Promise<{ ok: true } | { ok: false; reason: string }>;
   list?(owner: Partition, sessionId: string): Promise<readonly unknown[]>;
   isCanceled?(proposalId: string): boolean;
@@ -51,6 +53,10 @@ export function createGatewaySocketHandler(gateway: GatewayService, signingKey: 
   const sessions = new Map<string, { owner: Partition; sessionId: string }>();
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const reply = (status: number, value: unknown) => {
+      if (session && sessions.get(key(bearer!)) !== session) {
+        status = 401;
+        value = { error: 'UNAUTHORIZED' };
+      }
       res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(value ?? null));
     };
     const bearer = /^Bearer ([\w-]+)$/.exec(req.headers.authorization ?? '')?.[1];
@@ -59,6 +65,15 @@ export function createGatewaySocketHandler(gateway: GatewayService, signingKey: 
     const { owner, sessionId } = session;
     if (req.method === 'GET' && req.url === '/v1/services') return reply(200, await gateway.listServices(owner));
     if (req.method === 'GET' && req.url === '/v1/schema') return reply(200, gatewaySchema());
+    if (req.method === 'POST' && req.url === '/v1/plan-mode') {
+      const input = planModeBody.safeParse(await jsonBody(req, 1024));
+      if (!input.success) return reply(400, { error: 'INVALID_REQUEST' });
+      if (sessions.get(key(bearer)) !== session) return reply(401, { error: 'UNAUTHORIZED' });
+      if (!input.data.active) return reply(403, { error: 'FORBIDDEN' });
+      if (!proposalControl?.setPlanMode) return reply(501, { error: 'PLAN_MODE_UNSUPPORTED' });
+      await proposalControl.setPlanMode(owner, sessionId, true);
+      return reply(200, { ok: true, planMode: true });
+    }
     if (req.method === 'GET' && req.url === '/v1/receipts') {
       const items = proposalControl?.list ? await proposalControl.list(owner, sessionId) : [];
       if (sessions.get(key(bearer)) !== session) return reply(401, { error: 'UNAUTHORIZED' });

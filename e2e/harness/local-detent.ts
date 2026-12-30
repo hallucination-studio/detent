@@ -4,7 +4,10 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { appendFileSync, closeSync, constants, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync,
   readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
+import { createServer as createNetServer } from 'node:net';
 import { once } from 'node:events';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { stringify } from 'yaml';
 import type { Connection } from 'mysql2/promise';
@@ -13,12 +16,30 @@ import { keyringConfigSchema } from '../../executor/contracts.ts';
 import { redactOutbound } from '../../gitlab/src/redact.ts';
 import { cache, poll, roles, secret, type Stack } from './stack.ts';
 import type { Verifier } from './verifier.ts';
+import type { WebhookMux } from './webhook-mux.ts';
 
 export type Suite = 'order_api' | 'quota_ledger';
 const local = (port: number) => 'http://127.0.0.1:' + port;
 const minimal = { PATH: process.env.PATH, HOME: process.env.HOME, LANG: 'C.UTF-8', HOST: '127.0.0.1' };
 const roleNames = { control:'ctl', clearinghouse:'ch', kill_switch:'ks' };
 const domains = { control:'executor', clearinghouse:'clearinghouse', kill_switch:'effects' };
+
+async function allocateLocalPorts(count: number): Promise<number[]> {
+  const servers = Array.from({ length: count }, () => createNetServer());
+  try {
+    await Promise.all(servers.map(async server => {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+    }));
+    return servers.map(server => {
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') throw Error('PORT_ALLOCATION_FAILED');
+      return addr.port;
+    });
+  } finally {
+    await Promise.all(servers.map(server => new Promise<void>(resolve => server.close(() => resolve()))));
+  }
+}
 
 async function capture<T>(read:() => T | Promise<T>) {
   try { return (await read()) ?? null; }
@@ -165,19 +186,28 @@ export class LocalDetent {
   releaseHook = secret();
   killKey = secret();
   billingUser: string;
+  ports: { killSwitch: number; executor: number; channel: number };
   gateway: ReturnType<typeof createRemoteGatewayClient>;
+  private mux?: WebhookMux;
   private cleanups: (() => Promise<unknown>)[] = [];
   private children: ChildProcess[] = [];
   private dbEnv: Record<string,NodeJS.ProcessEnv> = {};
   private billing = secret();
   private runtimeSecrets:string[] = [];
-  constructor(stack: Stack, name: Suite) {
+  constructor(stack: Stack, name: Suite, mux?: WebhookMux) {
     this.name = name;
     this.stack = stack;
+    this.mux = mux;
+    this.ports = {
+      killSwitch: stack.c.ports.KILL_SWITCH,
+      executor: stack.c.ports.EXECUTOR,
+      channel: stack.c.ports.LOCAL_WEBHOOK,
+    };
     this.billingUser = 'billing_ro_' + this.run;
-    this.gateway = createRemoteGatewayClient(local(stack.c.ports.EXECUTOR),this.token);
+    this.gateway = createRemoteGatewayClient(local(this.ports.executor),this.token);
     this.group = 'e2e-' + (name === 'order_api' ? 'order-' : 'quota-') + this.run;
-    this.dir = cache + '/' + this.group;
+    // Keep Lab ancestors outside the checkout and DSH's writable temporary roots.
+    this.dir = join(homedir(),'.cache','detent-e2e-runtime',this.group);
     this.logs = cache + '/logs/' + name + '/' + this.run;
   }
   private async database(name: string, user: string, password: string, grants: string) {
@@ -206,7 +236,7 @@ export class LocalDetent {
       const env = Object.fromEntries(Object.entries(values).map(([key,value]) =>
         ['DETENT_' + role.toUpperCase() + '_MYSQL_' + key.toUpperCase(),String(value)]));
       this.dbEnv[role] = env;
-      execFileSync(process.execPath,['--import','tsx','scripts/apply-migrations.ts','--domain',domains[role],'--role',role],
+      execFileSync(process.execPath,['dist/scripts/apply-migrations.js','--domain',domains[role],'--role',role],
         { env:{ ...minimal,...env },stdio:'pipe' });
       await this.db.query("REVOKE CREATE, ALTER, INDEX, REFERENCES ON `" + name.replaceAll('_','\\_') + "`.* FROM ?@'%'",[name]);
     }
@@ -312,10 +342,11 @@ export class LocalDetent {
     await stack.api(api + '/repository/tags','root_owner','POST',{tag_name:version,ref:'main'});
   }
   private launch(name:string, file:string, env:NodeJS.ProcessEnv) {
-    for (const key of ['DETENT_SIGNING_KEY','DETENT_LEDGER_KEY','BOT_TURN_KEY','DEEPSEEK_API_KEY'])
+    for (const key of ['DETENT_SIGNING_KEY','DETENT_LEDGER_KEY','BOT_TURN_KEY','DEEPSEEK_API_KEY',
+      'DETENT_JEV_API_KEY','DETENT_JEV_TOKEN'])
       if (env[key]) this.runtimeSecrets.push(env[key]);
     const trace = name === 'executor' ? ['--import','./e2e/harness/observe.mjs'] : [];
-    const child = spawn(process.execPath,['--import','tsx',...trace,file],{ env:{ ...minimal,...env }, stdio:['ignore','pipe','pipe'] });
+    const child = spawn(process.execPath,[...trace,file],{ env:{ ...minimal,...env }, stdio:['ignore','pipe','pipe'] });
     this.children.push(child);
     const log = (stream:string,data:Buffer) => appendFileSync(this.logs + '/' + name + '.jsonl',
       JSON.stringify({ time:new Date(),stream,text:data.toString() }) + '\n',{mode:0o600});
@@ -329,6 +360,12 @@ export class LocalDetent {
   }
   async start() {
     const { c,s } = this.stack;
+    if (this.mux) {
+      const [killSwitch, executor, channel] = await allocateLocalPorts(3);
+      this.ports = { killSwitch, executor, channel };
+      this.gateway = createRemoteGatewayClient(local(this.ports.executor), this.token);
+      await this.mux.register(this);
+    }
     mkdirSync(this.logs,{recursive:true});
     mkdirSync(this.dir + '/mirror-executor',{recursive:true});
     mkdirSync(this.dir + '/mirror-channel',{recursive:true});
@@ -342,7 +379,7 @@ export class LocalDetent {
     const keyring = keyringConfigSchema.parse({ services:[
       { kind:'git',id:'gitlab',provider:'gitlab',origin:c.gitlab,allowedInsecureHosts:[new URL(c.gitlab).hostname],
         botId:String(s.users.bot.id),readTokenEnv:'GITLAB_READ_TOKEN',writeTokenEnv:'GITLAB_WRITE_TOKEN',webhookSecretEnv:'GITLAB_WEBHOOK_SECRET' },
-      { ...http('gitlab_api',c.gitlab),maxResponseBytes:32 << 20,
+      { ...http('gitlab_api',c.gitlab),maxResponseBytes:32 << 20,defaultTimeoutMs:120000,
         read:{kind:'header',headerName:'PRIVATE-TOKEN',valueEnv:'GITLAB_READ_TOKEN'},
         write:{kind:'header',headerName:'PRIVATE-TOKEN',valueEnv:'GITLAB_WRITE_TOKEN'},
         denyPathPrefixes:['/api/v4/admin','/api/v4/application','/api/v4/personal_access_tokens',
@@ -375,13 +412,13 @@ export class LocalDetent {
       this.alive();
       return fetch(local(port) + '/healthz',{ signal:AbortSignal.timeout(2000) }).then(r => r.ok,() => false);
     });
-    this.launch('kill-switch','effects/src/kill-switch-server.ts',{ ...this.dbEnv.kill_switch,DETENT_KILL_SWITCH_PORT:String(c.ports.KILL_SWITCH),
+    this.launch('kill-switch','dist/effects/src/kill-switch-server.js',{ ...this.dbEnv.kill_switch,DETENT_KILL_SWITCH_PORT:String(this.ports.killSwitch),
       DETENT_KILL_SWITCH_SECRET:this.killKey,DETENT_SHRINK_ACTIONS:JSON.stringify({
         'order_api:prod:target-node-01:hold':['block_new_writes','degrade_readonly'] }) });
-    await health(c.ports.KILL_SWITCH);
-    this.launch('executor','executor/main.ts',{ ...shared,DETENT_GIT_REPO:this.dir + '/mirror-executor',...this.dbEnv.clearinghouse,...this.dbEnv.kill_switch,
+    await health(this.ports.killSwitch);
+    this.launch('executor','dist/executor/main.js',{ ...shared,DETENT_GIT_REPO:this.dir + '/mirror-executor',...this.dbEnv.clearinghouse,...this.dbEnv.kill_switch,
       DETENT_ROOT_OWNERS:'gitlab:' + s.users.root_owner.id,DETENT_SIGNING_KEY:secret(),DETENT_LEDGER_KEY:secret(),
-      DETENT_AUTHORITY_MODE:'auto', DETENT_EXECUTOR_PORT:String(c.ports.EXECUTOR),GITLAB_WRITE_TOKEN:s.users.bot.token,
+      DETENT_AUTHORITY_MODE:'auto', DETENT_EXECUTOR_PORT:String(this.ports.executor),GITLAB_WRITE_TOKEN:s.users.bot.token,
       GITLAB_WEBHOOK_SECRET:this.webhook, NODE_KEY:cache + '/id',NODE_USER:'ops',
       JMS_READ_ID:s.jms.accessKeyId,JMS_READ_SECRET:s.jms.accessKeySecret,JMS_WRITE_ID:s.jms.writeKeyId,JMS_WRITE_SECRET:s.jms.writeKeySecret,
       E2E_OBSERVE_FILE:this.logs + '/reads.jsonl',E2E_OBSERVE_ORIGINS:JSON.stringify({
@@ -394,21 +431,24 @@ export class LocalDetent {
     });
     assert(info.isBootstrap && info.revision === this.initial.hub);
     const env = process.env;
-    this.launch('channel','channels/gitlab/main.ts',{ ...shared, DETENT_GIT_REPO:this.dir + '/mirror-channel', TMPDIR:this.tmp, PORT:String(c.ports.LOCAL_WEBHOOK),
-      DETENT_EXECUTOR_URL:local(c.ports.EXECUTOR),BOT_DATA_ROOT:this.dir + '/bot',BOT_TURN_KEY:secret(),GITLAB_BOT_USERNAME:s.users.bot.username,
+    this.launch('channel','dist/channels/gitlab/main.js',{ ...shared, DETENT_GIT_REPO:this.dir + '/mirror-channel', TMPDIR:this.tmp, PORT:String(this.ports.channel),
+      DETENT_EXECUTOR_URL:local(this.ports.executor),BOT_DATA_ROOT:this.dir + '/bot',BOT_TURN_KEY:secret(),GITLAB_BOT_USERNAME:s.users.bot.username,
       GITLAB_WEBHOOK_SECRET:this.webhook,GITLAB_COLLAB_TOKEN:s.users.bot.token,DETENT_SCHEDULER_TICK_MS:'5000',
       DETENT_WEBHOOK_SOURCES:JSON.stringify(quota ? [{source:'release_ci',auth:{kind:'hmac-sha256',secretEnv:'RELEASE_HOOK'},
         eventIdPath:'/eventId',targetIdPath:'/releaseTag',shaPath:'/commitSha',statusPath:'/status',summaryPath:'/summary',
         terminalStatuses:['published']}] : []),RELEASE_HOOK:this.releaseHook,DEEPSEEK_API_KEY:env.DEEPSEEK_API_KEY,
       DEEPSEEK_BASE_URL:env.DEEPSEEK_BASE_URL,DETENT_MODEL_PROVIDER:env.DETENT_MODEL_PROVIDER,DETENT_MODEL_NAME:env.DETENT_MODEL_NAME,
+      DETENT_JEV_ENABLED:env.DETENT_JEV_ENABLED,DETENT_JEV_PROVIDER:env.DETENT_JEV_PROVIDER,
+      DETENT_JEV_BASE_URL:env.DETENT_JEV_BASE_URL,DETENT_JEV_MODEL:env.DETENT_JEV_MODEL,
+      DETENT_JEV_API_KEY:env.DETENT_JEV_API_KEY,DETENT_JEV_TOKEN:env.DETENT_JEV_TOKEN,DETENT_JEV_TIMEOUT_MS:env.DETENT_JEV_TIMEOUT_MS,
       DETENT_ISOLATION_DRIVER:env.DETENT_ISOLATION_DRIVER });
-    await health(c.ports.LOCAL_WEBHOOK);
+    await health(this.ports.channel);
     await this.baseline();
   }
   async hold(resourceScope:string) {
     const body = JSON.stringify({ resourceScope,action:'block_new_writes',requestId:randomUUID() });
     const mac = createHmac('sha256',this.killKey).update(body).digest('hex');
-    const res = await fetch(local(this.stack.c.ports.KILL_SWITCH) + '/callbacks/kill-switch',{ method:'POST',body,headers:{'x-detent-signature':'sha256=' + mac} });
+    const res = await fetch(local(this.ports.killSwitch) + '/callbacks/kill-switch',{ method:'POST',body,headers:{'x-detent-signature':'sha256=' + mac} });
     assert.equal(res.status,200);
   }
   secretValues():string[] {
@@ -501,6 +541,7 @@ export class LocalDetent {
     return path;
   }
   async close(options?:{keepRemote?:boolean}) {
+    await this.mux?.unregister(this);
     const failures = [];
     for (const child of this.children.reverse()) {
       if (child.exitCode !== null || child.signalCode) continue;
@@ -509,13 +550,14 @@ export class LocalDetent {
       if (!await Promise.race([done,sleep(12000,false,{ref:false})])) { child.kill('SIGKILL'); await done; }
     }
     if (options?.keepRemote) {
-      console.log('Retained failed suite',JSON.stringify({group:this.group,databases:this.databases,tmp:this.tmp,logs:this.logs}));
+      console.log('Retained failed suite',JSON.stringify({group:this.group,databases:this.databases,tmp:this.tmp,dir:this.dir,logs:this.logs}));
       await this.db?.end();
       return;
     }
     for (const cleanup of this.cleanups.reverse()) {
       try { await cleanup(); } catch (error) { failures.push(error); }
     }
+    rmSync(this.dir,{ recursive:true,force:true });
     rmSync(this.tmp,{ recursive:true,force:true });
     if (failures.length) throw Error('Case cleanup failed for ' + this.group + ' (' + failures.length + ' operations)');
   }

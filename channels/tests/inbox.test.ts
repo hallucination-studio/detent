@@ -271,3 +271,57 @@ it('uses the configured IM target for unattended answers and requires the bound 
     expect(warn).toHaveBeenCalledWith('IM_POST_MUTATION_ERROR', 'ER_LOCK_DEADLOCK');
   } finally { await close(); }
 });
+
+it('does not block inbox workers on in-flight wakeup turns during push or pipeline webhooks', async () => {
+  const { settings, timeline } = discussion('unblocked issue');
+  const { inbox, rows } = fakeMysqlInbox();
+  const unblockWakeup = Promise.withResolvers<string>();
+  const wakeupStarted = Promise.withResolvers<void>();
+  const ask = vi.fn(async (_room: unknown, input: string) => {
+    if (input.includes('目标已确认执行')) {
+      wakeupStarted.resolve();
+      return unblockWakeup.promise;
+    }
+    return 'issue handled immediately';
+  });
+  const p = proposal({ owner: { channel: 'gitlab', permissionDomain: 'ops', projectId: 1, topic: 'mr/3',
+    threadScope: 'timeline', speakerId: '7', audience: 'internal', internal: false } });
+  let claimed = false;
+  const relay = {
+    async claimNextWakeup() {
+      if (claimed) return undefined;
+      claimed = true;
+      return { wakeupId: 'w1', caseId: 'c1', generation: 1, dshMessageId: 'm1', kind: 'APPROVAL_SETTLED',
+        payload: { source: 'gateway', summary: '目标已确认执行。', proposalId: p.id, receipt: receipt(p),
+          data: { speakerId: '7', level: 'internal', carrier: 'git', project: 'ops' } } } as unknown as ClaimedWakeup;
+    },
+    async getCase() {
+      return { caseId: 'c1', permissionDomain: 'ops', originChannel: 'gitlab', originProjectId: '1',
+        originTopic: 'mr/3', threadScope: 'timeline', speakerId: 'shared-thread', audience: 'internal',
+        internal: false, status: 'ACTIVE', watches: [] } as unknown as CaseRecord;
+    },
+    markWakeupAdmitted: async () => undefined,
+    settleWakeup: async () => undefined,
+    findCasesByWatch: async () => [],
+    findCaseByIdentity: async () => undefined,
+  };
+  const server = using(webhook({ ...settings, brain: { ask } as unknown as Colleague, inbox,
+    relay: relay as unknown as import('../../executor/relay/store.ts').RelayStore, maxConcurrentInbox: 2 }));
+  const slowWakeup = server.drainWakeups();
+  await wakeupStarted.promise;
+
+  for (let i = 1; i <= 3; i++) {
+    await inbox.submit('push-' + i, { kind: 'gitlab', event: { object_kind: 'push', project: { id: 1 },
+      before: 'a'.repeat(40), after: String(i).padStart(40, 'b'), ref: 'refs/heads/main' } }, undefined, 'gitlab');
+  }
+  await inbox.submit('issue-2', { kind: 'gitlab', event }, undefined, 'gitlab');
+
+  await server.drainInbox();
+  for (const key of ['push-1', 'push-2', 'push-3', 'issue-2']) {
+    expect(rows.get(key)?.state).toBe('DELIVERED');
+  }
+  expect(timeline[0]?.body).toContain('issue handled immediately');
+
+  unblockWakeup.resolve('wakeup settled');
+  await slowWakeup;
+});

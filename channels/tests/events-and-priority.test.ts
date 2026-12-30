@@ -1,4 +1,5 @@
 import { userInfo } from 'node:os';
+import { normalizeDshTurnError } from '../../runtime/src/runtime/colleague.ts';
 import { digest } from '../../executor/seal.ts';
 import { signInteractionPayload, signedInteractionPayload } from '../approvals.ts';
 import { cli } from '../cli/index.ts';
@@ -358,7 +359,7 @@ it('cancels an in-flight review on shutdown', async () => {
 
 it('seals a disposed Lab once and leaves writer contention retryable', async () => {
   const { handle, ask, notes, meta } = fixture();
-  ask.mockRejectedValueOnce(Error('SESSION_WRITER_BUSY')).mockRejectedValueOnce(Error('aborted: disposed'));
+  ask.mockRejectedValueOnce(Error('SESSION_WRITER_BUSY')).mockRejectedValueOnce(normalizeDshTurnError(Error('The Session Agent was disposed before the input finished.')));
   expect(await handle(mr('open', a))).toBe(409);
   expect(notes).toHaveLength(0);
   expect(await handle(mr('open', a))).toBe(204);

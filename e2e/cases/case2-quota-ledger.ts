@@ -75,10 +75,15 @@ async function signedRelease(v:Verifier) {
     for (const card of await v.cards(t)) {
       const r = card.proposal.frozenRequest;
       if (r.carrier !== 'git' || (r.action !== 'create_tag' && r.action !== 'create_release') || r.tagName !== version) continue;
-      if (await v.approveGit(t,[repo],'prod_owner',[r.action],[card])) proposals.set(r.action,card.proposal.id);
+      await v.approveGit(t,[repo],'prod_owner',[r.action],[card]);
+    }
+    for (const p of await v.settledGitProposals(repo,['create_tag','create_release'])) {
+      const r = p.frozenRequest;
+      if (r.carrier === 'git' && (r.action === 'create_tag' || r.action === 'create_release') && r.tagName === version)
+        proposals.set(r.action,p.id);
     }
     const main = await v.head(repo);
-    return proposals.size >= 1 && Boolean(main) && await v.tag(repo,version) === main &&
+    return proposals.has('create_release') && Boolean(main) && await v.tag(repo,version) === main &&
       Boolean(await v.api(repo,'/releases/' + version,'root_owner','GET',undefined,true));
   });
   for (const id of proposals.values()) await v.confirmed(await v.h.gateway.proposal(id));

@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { rm } from 'node:fs/promises';
-import { DeepSeekHarness, type RunResult } from '@deepseek-ai/dsh-sdk-client';
+import { DeepSeekHarness, type DeepSeekHarnessOptions, type RunResult } from '@deepseek-ai/dsh-sdk-client';
 import { publicServiceSummary } from '../../colleague/engineering/context.ts';
 import { installProfile } from '../../colleague/profile.ts';
 import {
@@ -20,6 +20,7 @@ import {
   isDshSessionNotFoundError,
   normalizeDshTurnError,
   resolveSafeLabsBase,
+  scrubLabProcessEnv,
   selectIsolationDriver,
   workspaceWritePatch,
   type ActiveSessionLease,
@@ -45,7 +46,6 @@ const MAX_SNAPSHOT_TIMEOUT_MS = 600_000;
 const DEFAULT_MODEL_MAX_REQUESTS = 256;
 const DEFAULT_MODEL_MAX_OUTPUT_TOKENS = 8192;
 const DEFAULT_MODEL_MAX_TOTAL_OUTPUT_TOKENS = 524_288;
-const AUDIENCE_LEVELS: readonly Classification[] = ['public', 'internal', 'confidential', 'restricted'];
 
 function parsePositiveInt(raw: number | string | undefined, fallback: number, max: number, errorCode: string): number {
   if (raw === undefined || raw === '') return fallback;
@@ -79,6 +79,7 @@ interface RepoSnapshotSpec {
 
 interface ResolvedRepoRemote {
   readonly remoteUrl: string;
+  readonly slug?: string;
   readonly defaultBranch?: string;
   readonly level?: Classification;
   readonly mirrorKey?: string;
@@ -120,10 +121,7 @@ export interface LabConfig {
   skillsDir?: string;
   memoryDir?: string;
   sharedThread?: boolean;
-  /** Optional team experience directory outside the writable roots. */
-  sharedExperienceDir?: string;
-  /** Optional explicit scope allowlist for `sharedExperienceDir` (defaults to caller domain/project/visible audience). */
-  sharedExperienceAllowedScopes?: readonly string[];
+  onUserQuestion?: DeepSeekHarnessOptions['onUserQuestion'];
   /** Optional cross-pod persistence hooks for stock DSH native `historyDir`. */
   historySync?: LabHistorySync;
   sessionId?: string;
@@ -163,7 +161,7 @@ type LabIdentity = Omit<Principal, 'projectId' | 'internal'> & Partial<Pick<Prin
   { topic?: string; threadScope?: string };
 
 interface RepoSnapshot {
-  alias: string; project: string; role: string; projectId: number | string;
+  alias: string; project: string; role: string; projectId: number | string; slug?: string;
   defaultBranch: string; revision: string; path: string;
 }
 
@@ -188,20 +186,20 @@ function scrubSecrets(raw: string, secrets: readonly string[]): string {
   return secrets.reduce((text, key) => key ? text.replaceAll(key, '[redacted]') : text, raw);
 }
 
-function deriveSharedExperienceScopes(identity: LabIdentity): string[] {
-  const maxIdx = AUDIENCE_LEVELS.indexOf(identity.audience);
-  const visibleAudiences = maxIdx >= 0 ? AUDIENCE_LEVELS.slice(0, maxIdx + 1) : ['public'];
-  const proj = identity.projectId !== undefined ? String(identity.projectId) : 'hub';
-  return [
-    `domain:${identity.permissionDomain}`,
-    `project:${proj}`,
-    `${identity.permissionDomain}:${proj}`,
-    ...visibleAudiences.flatMap(aud => [
-      `domain:${identity.permissionDomain}:audience:${aud}`,
-      `project:${proj}:audience:${aud}`,
-      `${identity.permissionDomain}:${proj}:${aud}`,
-    ]),
-  ];
+function listHubFiles(hubDir: string, limit = 64): string[] {
+  const files: string[] = [];
+  function visit(dir: string, prefix: string, depth: number) {
+    if (depth > 4 || files.length >= limit || !existsSync(dir)) return;
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (files.length >= limit) return;
+      if (entry.name === '.git' || entry.isSymbolicLink()) continue;
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) visit(join(dir, entry.name), rel, depth + 1);
+      else if (entry.isFile()) files.push(rel);
+    }
+  }
+  visit(hubDir, '', 0);
+  return files;
 }
 
 // Governance names repositories. Only the trusted resolver can supply a transport or credentials.
@@ -222,17 +220,23 @@ export async function syncHubProjectSnapshots(
   const mirrorRoot = assertProtectedPath(mirrors);
   mkdirSync(reposDir, { mode: 0o700 });
   const aliases = new Set<string>();
-  const candidates: Pick<RepoSnapshotSpec, 'project' | 'projectId' | 'alias' | 'role'>[] = [];
+  const allocateAlias = (base: string) => {
+    let candidate = base;
+    for (let i = 1; aliases.has(candidate.toLowerCase()); i++) candidate = base + '-' + i;
+    aliases.add(candidate.toLowerCase());
+    return candidate;
+  };
+  const candidates: Array<Pick<RepoSnapshotSpec, 'project' | 'projectId' | 'alias' | 'role'> & { numeric: boolean }> = [];
   projectsLoop: for (const [project, governance] of Object.entries(projects)) {
     if (!visible(governance.audience, identity.audience)) continue;
     for (const projectId of new Set(governance.repos)) {
       if (config.maxSnapshots !== undefined && candidates.length >= config.maxSnapshots) break projectsLoop;
-      const slug = String(projectId).split('/').at(-1)!.replace(/\.git$/, '');
+      const raw = String(projectId).trim();
+      const numeric = /^\d+$/.test(raw);
+      const slug = raw.split('/').at(-1)!.replace(/\.git$/, '');
       const role = /^[a-zA-Z0-9_-][\w.-]{0,95}$/.test(slug) ? slug : 'repo';
-      let alias = role;
-      for (let i = 1; aliases.has(alias.toLowerCase()); i++) alias = role + '-' + i;
-      aliases.add(alias.toLowerCase());
-      candidates.push({ project, projectId, alias, role });
+      const alias = numeric ? role : allocateAlias(role);
+      candidates.push({ project, projectId, alias, role, numeric });
     }
   }
 
@@ -240,27 +244,36 @@ export async function syncHubProjectSnapshots(
   const failures: RepoSnapshotFailure[] = [];
   const pending = candidates.entries();
   const worker = async () => {
-    for (const [index, info] of pending) {
-      const { alias, project } = info;
+    for (const [index, { numeric, ...info }] of pending) {
+      const { project } = info;
       const governance = projects[project];
-      const dir = join(reposDir, alias);
+      let allocatedDir = numeric ? undefined : join(reposDir, info.alias);
+      let finalAlias = info.alias;
+      let finalRole = info.role;
       try {
         const remote = await resolveRepoRemote({ ...info, defaultBranch: 'HEAD', level: governance.audience });
         if (!remote || !isAllowedRemoteUrl(remote.remoteUrl)) continue;
         const level = maxClassification(governance.audience, remote.level ?? governance.audience);
-        const { remoteUrl, readToken, authHeader, defaultBranch = 'HEAD' } = remote;
+        const { remoteUrl, readToken, authHeader, defaultBranch = 'HEAD', slug } = remote;
         if (!visible(level, identity.audience) || !await canAccessRepo(
           { ...info, defaultBranch, remoteUrl, level }, identity.speakerId, identity.audience)) continue;
+        if (numeric) {
+          const slugLeaf = slug?.split('/').at(-1)?.replace(/\.git$/, '');
+          finalRole = slugLeaf && /^[a-zA-Z0-9_-][\w.-]{0,95}$/.test(slugLeaf) ? slugLeaf : info.role;
+          finalAlias = allocateAlias(finalRole);
+          allocatedDir = join(reposDir, finalAlias);
+        }
         const key = digest([identity.channel, identity.permissionDomain, identity.speakerId, identity.audience,
           identity.internal, remote.mirrorKey, remoteUrl]);
         const mirror = join(mirrorRoot, key + '.git');
         const revision = await syncRepoMirrorAsync(mirror, { remoteUrl, ref: defaultBranch, readToken, authHeader, timeoutMs, includeRefs: true });
-        mkdirSync(dir, { mode: 0o700 });
-        await materializeReadOnlySnapshotAsync(mirror, dir, revision, { includeRefs: true });
-        snapshots[index] = { ...info, defaultBranch, revision, path: '../repos/' + alias };
+        mkdirSync(allocatedDir!, { mode: 0o700 });
+        await materializeReadOnlySnapshotAsync(mirror, allocatedDir!, revision, { includeRefs: true });
+        snapshots[index] = { ...info, alias: finalAlias, role: finalRole, ...(slug ? { slug } : {}),
+          defaultBranch, revision, path: '../repos/' + finalAlias };
       } catch {
-        await rm(dir, { recursive: true, force: true });
-        failures[index] = { ...info, error: 'REPO_SNAPSHOT_FAILED' };
+        if (allocatedDir) await rm(allocatedDir, { recursive: true, force: true });
+        failures[index] = { ...info, alias: finalAlias, role: finalRole, error: 'REPO_SNAPSHOT_FAILED' };
       }
     }
   };
@@ -293,17 +306,26 @@ function stageRuntime(plugins: string) {
 }
 
 function zone2Client(launch: IsolationLaunch, args: string[], cwd: string, env: NodeJS.ProcessEnv,
-  eligible: () => Promise<boolean>, expiresAt: number) {
-  const child = spawn(process.execPath, [launch.dshBin, ...args], {
-    cwd, env: buildZone2RuntimeEnv(env), stdio: ['pipe', 'pipe', 'ignore'],
+  eligible: () => Promise<boolean>, expiresAt: number, onUserQuestion?: DeepSeekHarnessOptions['onUserQuestion']) {
+  const child = spawn(process.execPath, args, {
+    cwd, env: { ...buildZone2RuntimeEnv(env), ...(launch.envOverrides?.PATH && { PATH: launch.envOverrides.PATH }) },
+    stdio: ['pipe', 'pipe', 'ignore'],
   });
   type Reply = Record<string, unknown>;
   let sequence = 0, stopped = false, buffer = '';
   const pending = new Map<number, { resolve: (value: Reply) => void; reject: (error: Error) => void }>();
   const exited = new Promise<void>(resolve => child.once('close', () => resolve()));
+  const questions = new Set<AbortController>();
+  let acceptingQuestions = false;
+  function cancelQuestions() {
+    acceptingQuestions = false;
+    for (const controller of questions) controller.abort();
+    questions.clear();
+  }
   function fail() {
     if (stopped) return;
     stopped = true;
+    cancelQuestions();
     for (const call of pending.values()) call.reject(Error('ZONE2_RUNTIME_FAILED'));
     pending.clear();
     if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL');
@@ -326,6 +348,19 @@ function zone2Client(launch: IsolationLaunch, args: string[], cwd: string, env: 
         if (reply.method === 'runtime/eligible' && typeof reply.id === 'string') {
           void eligible().catch(() => false).then(result => {
             if (!stopped) child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: reply.id, result }) + '\n');
+          });
+          continue;
+        }
+        if (reply.method === 'runtime/user-question' && typeof reply.id === 'string') {
+          const controller = new AbortController();
+          questions.add(controller);
+          const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(25_000)]);
+          void Promise.resolve().then(() => acceptingQuestions && !signal.aborted && onUserQuestion
+            ? onUserQuestion(reply.params?.request, { signal })
+            : { cancelled: true as const }).catch(() => ({ cancelled: true })).then(result => {
+            questions.delete(controller);
+            if (!stopped && child.stdin.writable)
+              child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: reply.id, result: signal.aborted ? { cancelled: true } : result }) + '\n');
           });
           continue;
         }
@@ -356,20 +391,26 @@ function zone2Client(launch: IsolationLaunch, args: string[], cwd: string, env: 
       if (memory) await rpc('runtime/resume', { sessionId, restore });
     },
     async run(input: string, sessionId: string, sessionKey: string, deliveryId: string, dshMessageId: string): Promise<RunResult> {
-      const reply = await rpc('runtime/run', { input, sessionId, sessionKey, deliveryId, dshMessageId },
-        Math.max(1, expiresAt - Date.now()));
+      acceptingQuestions = true;
+      let reply: Reply;
+      try {
+        reply = await rpc('runtime/run', { input, sessionId, sessionKey, deliveryId, dshMessageId },
+          Math.max(1, expiresAt - Date.now()));
+      } finally { cancelQuestions(); }
       if (reply.deduplicated) throw Error('DUPLICATE_DELIVERY');
       const outcome = reply.outcome as { kind?: unknown; body?: unknown } | undefined;
       const { finishReason } = reply;
+      const hasBody = outcome?.kind === 'completed' || outcome?.kind === 'waiting';
       if (reply.dshMessageId !== dshMessageId || !outcome ||
           !(finishReason === null || typeof finishReason === 'string') ||
-          (outcome.kind === 'completed' && (finishReason !== 'completed' || typeof outcome.body !== 'string')))
+          (outcome.kind === 'completed' && finishReason !== 'completed') || (hasBody && typeof outcome.body !== 'string'))
         throw Error('ZONE2_INVALID_RESULT');
       // Raw DSH events and tool output stay in the Lab.
-      return { sessionId, finishReason, finalResponse: outcome.kind === 'completed' ? String(outcome.body) : '',
+      return { sessionId, finishReason, finalResponse: hasBody ? String(outcome.body ?? '') : '',
         events: [], notifications: [] };
     },
     async close() {
+      cancelQuestions();
       const timer = setTimeout(fail, 20_000);
       try {
         if (!stopped) {
@@ -407,15 +448,6 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     const skills = realpathSync(config.skillsDir);
     if ((skills + sep).startsWith(memory.root + sep) || (memory.root + sep).startsWith(skills + sep))
       throw Error('OVERLAPPING_SKILLS');
-  }
-  let sharedExperienceDir: string | undefined;
-  if (config.sharedExperienceDir) {
-    const st = lstatSync(config.sharedExperienceDir);
-    if (st.isSymbolicLink() || !st.isDirectory()) throw Error('UNSAFE_SHARED_EXPERIENCE');
-    sharedExperienceDir = realpathSync(config.sharedExperienceDir);
-    if (memory && ((sharedExperienceDir + sep).startsWith(memory.root + sep) || (memory.root + sep).startsWith(sharedExperienceDir + sep))) {
-      throw Error('OVERLAPPING_SHARED_EXPERIENCE');
-    }
   }
   const ttlMs = parsePositiveInt(
     config.labTtlMs ?? process.env.DETENT_LAB_TTL_MS,
@@ -455,6 +487,12 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
   let closed = false;
   const active = () => !closed && Date.now() < expiresAt;
   const eligible = async () => active() && await verify() && active();
+  // Membership can remain valid between turns. Model and approval access require live admission as well.
+  let admittedTurn: symbol | undefined;
+  const eligibleTurn = async () => {
+    const turn = admittedTurn;
+    return !!turn && await eligible() && turn === admittedTurn;
+  };
   // The stock profile uses its Messages adapter for both Anthropic-format upstreams.
   const provider = config.provider === 'openai-compatible' ? config.provider : 'deepseek-official';
   const model = config.model ?? 'deepseek-flash';
@@ -515,8 +553,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     const labImage = validateLabImage(config.labImage ?? matchedProject?.labImage);
     const repoSnapshotFailures: RepoSnapshotFailure[] = [];
     const repoSnapshots = await syncHubProjectSnapshots(config, identity, root, projects, failure => repoSnapshotFailures.push(failure));
-    const snapshots = repoSnapshots.length ? [join(root, 'repos')] : [];
-    if (sharedExperienceDir) snapshots.push(sharedExperienceDir);
+    const snapshots = existsSync(join(root, 'repos')) ? [join(root, 'repos')] : [];
     const services = (config.serviceSummaries ?? []).filter(service => visible(service.level, identity.audience))
       .map(publicServiceSummary);
 
@@ -535,11 +572,12 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     const policy = join(root, 'isolation.patch.yml');
     writeFileSync(policy, [
       ...workspaceWritePatch(workspace, sessionHome, tmpDir),
-      ...(shared ? ['- id: session-persistence-jsonl', '  config:', '    compression: none',
-        '    root: !!js "process.env.DETENT_HISTORY_DIR ? process.env.DETENT_HISTORY_DIR + \'/sessions\' : dshHomePath(\'sessions\')"'] : []),
+      ...(!runtime && config.onUserQuestion ? [
+        '- insert:', '    - id: tool-ask-user', '      name: "@deepseek-ai/dsh-tool-ask-user"',
+      ] : []),
     ].join('\n'), { mode: 0o400 });
     const proxy = await createModelProxy({ apiKey: config.apiKey, baseUrl: config.baseUrl, provider: config.provider,
-      eligible, secrets: credentials });
+      eligible: eligibleTurn, secrets: credentials });
     cleanup.push(proxy.close);
     const inference = proxy.issue({
       sessionId,
@@ -554,6 +592,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     credentials.push(inference.token);
     const clean = (raw: string) => redactOutbound(raw, credentials, true);
     const context = join(root, 'context.json');
+    const hubFiles = !hub.isBootstrap ? listHubFiles(hubDir) : [];
     function updateContext(commitments: readonly string[]) {
       const visibleProjects = !hub.isBootstrap ? Object.fromEntries(
         Object.entries(projects).filter(([, p]) => visible(p.audience, identity.audience))
@@ -567,6 +606,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
         audience: identity.audience,
         lab: { workspace, tmpDir },
         hub: { revision, isBootstrap: hub.isBootstrap, path: hubDir,
+          ...(hubFiles.length > 0 && { files: hubFiles }),
           ...(visibleProjects && Object.keys(visibleProjects).length > 0 && { projects: visibleProjects }) },
         services,
         ...(repoSnapshots.length > 0 && { repoSnapshots }),
@@ -590,46 +630,33 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
       skillsDir: config.skillsDir,
     });
     cleanup.push(launch.cleanup);
-    const sharedExperienceAllowedScopes = sharedExperienceDir
-      ? config.sharedExperienceAllowedScopes !== undefined
-        ? config.sharedExperienceAllowedScopes.join(',')
-        : process.env.DETENT_EXPERIENCE_ALLOWED_SCOPES !== undefined
-          ? process.env.DETENT_EXPERIENCE_ALLOWED_SCOPES
-          : deriveSharedExperienceScopes(identity).join(',')
-      : undefined;
-    const env = {
-      ...(process.platform === 'linux' ? {} : {
-        PATH: '/opt/homebrew/bin:/usr/local/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin',
-      }),
+    const env = scrubLabProcessEnv({
       LANG: 'en_US.UTF-8', HOME: sessionHome, TMPDIR: tmpDir,
       DSH_TELEMETRY_DISABLED: '1', DETENT_CONTEXT_FILE: context, DETENT_SKILLS_DIR: config.skillsDir,
       DETENT_HISTORY_DIR: history,
-      ...(sharedExperienceDir ? {
-        DETENT_SHARED_EXPERIENCE_DIR: sharedExperienceDir,
-        DETENT_EXPERIENCE_ALLOWED_SCOPES: sharedExperienceAllowedScopes,
-      } : {}),
       DETENT_ROOM_SKILLS: roomSkills,
       DETENT_ROOM_STORAGE: history && join(history, 'rooms', digest([identity.topic, identity.threadScope])),
       DETENT_MODEL_PROXY_URL: proxy.url, DETENT_MODEL_SESSION_TOKEN: inference.token,
       DETENT_MODEL_PROVIDER: provider, DETENT_MODEL_NAME: model,
       DETENT_GATEWAY_TOKEN: config.gatewayToken,
       ...launch.envOverrides,
-    };
+    });
+    if (launch.envOverrides?.PATH) env.PATH = launch.envOverrides.PATH;
     const logicalCwd = memory?.origin ?? workspace;
     const patches = [policy, ...launch.extraPatches];
     let runTurn: (input: string, sid: string, delivery: string, mid: string) => Promise<RunResult>;
     if (runtime) {
       const client = harness = zone2Client(launch, [...runtime.args, workspace, logicalCwd,
-        String(maxOutputTokensPerRequest), ...patches], tmpDir, { ...env, DSH_HOME: dshHome }, eligible, expiresAt);
+        String(maxOutputTokensPerRequest), ...patches], tmpDir, { ...env, DSH_HOME: dshHome }, eligibleTurn, expiresAt, config.onUserQuestion);
       await client.start(logicalCwd, sessionId, !!memory, !!config.sessionId);
       runTurn = (input, sid, delivery, mid) => client.run(input, sid, sessionKey, delivery, mid);
     } else {
       const dsh = harness = new DeepSeekHarness({ profile: 'colleague', dshHome, dshBin: launch.dshBin,
         processCwd: workspace, cwd: logicalCwd, patches, env, provider,
         model, maxTokens: maxOutputTokensPerRequest, initializeTimeoutMs: 20000, disposeEofGraceMs: 15000, approvalRequests: true,
-        onUserQuestion: async () => ({ cancelled: true }) });
+        ...(config.onUserQuestion && { onUserQuestion: config.onUserQuestion }) });
       dsh.client.start();
-      dsh.client.onRequest(createSafeApprovalRequestHandler(eligible));
+      dsh.client.onRequest(createSafeApprovalRequestHandler(eligibleTurn));
       await dsh.start();
       if (memory && config.sessionId) {
         // Restore before a working-directory request can shadow the existing session.
@@ -668,12 +695,10 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
         checkAbort();
         if (!await eligible()) throw Error('ACCESS_DENIED');
         checkAbort();
-        chmodSync(context, 0o600);
-        try { updateContext(commitments); } finally { chmodSync(context, 0o400); }
         const safe = scrubSecrets(input, credentials);
         const turnDeliveryId = deliveryId ?? randomUUID();
         const turnLease = activeLease ?? config.activeLease;
-        let result: Awaited<ReturnType<DeepSeekHarness['run']>> | undefined;
+        let result: RunResult | undefined;
         let currentEpoch = turnLease?.epoch ?? 0;
         const admitted = await bridge.admitWithFlush({
           acquireSessionLease: async (sk, owner, leaseMs) => {
@@ -694,6 +719,8 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
           hasMessage: async (_sid, mid) => deliveryId !== undefined && seenDeliveries.has(mid),
           admitMessage: async (sid, mid, payload) => {
             checkAbort();
+            chmodSync(context, 0o600);
+            try { updateContext(commitments); } finally { chmodSync(context, 0o400); }
             const stopped = Promise.withResolvers<never>();
             const stop = (error: unknown) => {
               stopped.reject(error);
@@ -714,8 +741,10 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
               void renewing.catch(stop);
             }, 20_000).unref();
             try {
+              admittedTurn = Symbol();
               result = await Promise.race([runTurn(payload, sid, turnDeliveryId, mid), stopped.promise]);
             } finally {
+              admittedTurn = undefined;
               clearInterval(heartbeat);
               signal?.removeEventListener('abort', abort);
               await renewing;

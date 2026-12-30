@@ -3,7 +3,8 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { connect, createServer, type Socket } from 'node:net';
 import { dirname, isAbsolute, join, normalize } from 'node:path';
-import { assertProtectedPath, safeNetworkProxies, systemTempRoots } from '../runtime/colleague.js';
+import { assertProtectedPath, systemTempRoots } from '../runtime/colleague.js';
+import { sandboxRunner } from './bwrap.js';
 import { launcher, readOnlyInputs, type IsolationDriver, type IsolationSpec } from './types.js';
 
 export type { IsolationDriver, IsolationLaunch } from './types.js';
@@ -57,7 +58,7 @@ const sdk = createRequire(import.meta.url).resolve('@deepseek-ai/dsh-sdk-client/
 const fromSdk = createRequire(sdk);
 
 class LocalWorkspaceIsolationDriver implements IsolationDriver {
-  constructor(readonly platform: 'darwin' | 'linux') {}
+  constructor(readonly platform: 'darwin' | 'linux', private readonly runner?: ReturnType<typeof sandboxRunner>) {}
 
   async prepareLaunch(spec: IsolationSpec) {
     const manifest = fromSdk.resolve('@deepseek-ai/dsh/package.json');
@@ -82,7 +83,7 @@ class LocalWorkspaceIsolationDriver implements IsolationDriver {
       if (path !== undefined) assertProtectedPath(path, writable);
     }
 
-    const envOverrides = safeNetworkProxies(process.env);
+    const envOverrides: NodeJS.ProcessEnv = {};
     const sockets = new Set<Socket>();
     let relay: ReturnType<typeof createServer> | undefined;
     const dispose = () => {
@@ -107,9 +108,8 @@ class LocalWorkspaceIsolationDriver implements IsolationDriver {
         if (!address || typeof address === 'string') throw Error('GATEWAY_RELAY_FAILED');
         envOverrides.DETENT_GATEWAY_URL = 'http://127.0.0.1:' + address.port;
       }
-      const launch = launcher('local-workspace', shell, [process.execPath, ...spec.zone2 ? [] : [bin]],
-        launchBase, cliDir);
-      return { ...launch, envOverrides, cleanup() { dispose(); launch.cleanup(); } };
+      const launch = launcher('local-workspace', shell, spec.zone2 ? process.execPath : bin, launchBase, cliDir, this.runner);
+      return { ...launch, envOverrides: { ...launch.envOverrides, ...envOverrides }, cleanup() { dispose(); launch.cleanup(); } };
     } catch (error) {
       dispose();
       throw error;
@@ -132,5 +132,5 @@ export function selectIsolationDriver(
   const requested = assertSupportedDriver(env);
   if (platform !== 'darwin' && platform !== 'linux') throw Error('UNSUPPORTED_ISOLATION_PLATFORM');
   if (requested && requested !== platform) throw Error('UNSUPPORTED_ISOLATION_DRIVER');
-  return new LocalWorkspaceIsolationDriver(platform);
+  return new LocalWorkspaceIsolationDriver(platform, sandboxRunner(platform, env));
 }

@@ -150,6 +150,25 @@ export async function syncRepoMirrorAsync(repo: string, options: RevisionOptions
         if (allowEmpty) return EMPTY_REPO_REVISION;
         throw Error('MIRROR_SYNC_FAILED');
       }
+      let refsSynced = false;
+      if (options.includeRefs && !allowEmpty && ref !== 'HEAD' && !ref.startsWith('refs/') && !commit.safeParse(ref).success) {
+        refsSynced = await remote.run(fetchRefs(url)).then(() => true, () => {
+          console.warn('MIRROR_REFS_REFRESH_FAILED');
+          return false;
+        });
+        if (refsSynced) {
+          const remoteBranch = 'refs/remotes/origin/' + ref;
+          const tagRef = 'refs/tags/' + ref;
+          const refs = (await gitAsync(dir, ['for-each-ref', '--format=%(refname)', remoteBranch, tagRef], timeoutMs))
+            .trim().split('\n').filter(Boolean);
+          const matched = refs.includes(remoteBranch) ? remoteBranch : refs.includes(tagRef) ? tagRef : undefined;
+          if (matched) {
+            const sha = await resolveRepoRevisionAsync(dir, matched, timeoutMs);
+            await gitAsync(dir, ['update-ref', dest, sha], timeoutMs);
+            return sha;
+          }
+        }
+      }
       const tmp = 'refs/detent-fetch/' + randomUUID();
       try {
         await remote.run(['fetch', '-q', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--', url.href, ref + ':' + tmp]);
@@ -161,7 +180,7 @@ export async function syncRepoMirrorAsync(repo: string, options: RevisionOptions
       const sha = await resolveRepoRevisionAsync(dir, tmp, timeoutMs);
       await gitAsync(dir, ['update-ref', dest, sha], timeoutMs);
       await gitAsync(dir, ['update-ref', '-d', tmp, sha], timeoutMs);
-      if (options.includeRefs) {
+      if (options.includeRefs && !refsSynced) {
         // Already inside the mirror queue. Re-entering syncRepoRefsAsync would deadlock.
         try { await remote.run(fetchRefs(url)); }
         catch { console.warn('MIRROR_REFS_REFRESH_FAILED'); }
@@ -279,9 +298,9 @@ export function allowsPath(rules: string[], path: string) {
   if (!isValidRepoPath(path)) return false;
   if (rules.includes('*') || rules.includes('**')) return true;
   return rules.includes(path) || rules.some(rule => {
-    const prefix = rule.endsWith('/**') ? rule.slice(0, -2) : rule.endsWith('/') ? rule : '';
+    const prefix = rule.endsWith('/**') ? rule.slice(0, -2) : rule;
     // Directory grants include ordinary dotfiles; isValidRepoPath always hard-blocks .git, .., and traversal.
-    return prefix.length > 0 && path.startsWith(prefix);
+    return prefix.endsWith('/') && path.startsWith(prefix);
   });
 }
 export function sanitizeMrText(raw: string, multiline = false): string {

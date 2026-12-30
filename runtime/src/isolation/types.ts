@@ -1,6 +1,7 @@
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { labEnvironment, safeNetworkProxies } from '../runtime/colleague.js';
+import { labPath, safeNetworkProxies } from '../runtime/colleague.js';
+import type { sandboxRunner } from './bwrap.js';
 
 export interface IsolationSpec {
   zone2?: boolean;
@@ -36,10 +37,10 @@ export function readOnlyInputs(spec: IsolationSpec) {
     ...spec.memory ? [spec.memory.origin, spec.memory.history] : [], ...spec.skillsDir ? [spec.skillsDir] : [], ...spec.caCerts ?? []];
 }
 
-// Stage the launcher alongside the Lab inputs, outside the writable workspace.
-export function launcher(label: string, shellPlugin: string, cmd: string[], base: string,
-  binDir?: string): IsolationLaunch {
-  const dir = realpathSync(mkdtempSync(join(base, 'detent-launch-')));
+// Stage the shell adapter alongside the Lab inputs, outside the writable workspace.
+export function launcher(label: string, shellPlugin: string, dshBin: string, base: string,
+  binDir?: string, runner?: ReturnType<typeof sandboxRunner>): IsolationLaunch {
+  const dir = realpathSync(mkdtempSync(join(base, 'detent-shell-')));
   const cleanup = () => {
     rmSync(dir, { recursive: true, force: true });
   };
@@ -66,21 +67,13 @@ export function launcher(label: string, shellPlugin: string, cmd: string[], base
       '}',
     ].join('\n'), { mode: 0o400 });
     writeFileSync(patch, [
+      ...runner ? ['- id: sandbox', '  config: ' + JSON.stringify(runner)] : [],
       '- id: bash-sandbox', '  disabled: true', '- insert:', '    - id: lab-bash',
       '      name: ' + JSON.stringify(shell),
       '      config:', '        timeoutMs: 30000', '        maxTimeoutMs: 600000',
     ].join('\n'), { mode: 0o400 });
-    const dshBin = join(dir, 'launch.mjs');
-    const path = process.platform === 'darwin'
-      ? '/opt/homebrew/bin:/usr/local/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin'
-      : '/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin';
-    writeFileSync(dshBin, 'const argv = ' + JSON.stringify(cmd) + ';\n' +
-      'const allowed = new Set(' + JSON.stringify(labEnvironment) + ');\n' +
-      'const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => allowed.has(k)));\n' +
-      'Object.assign(env, (' + safeNetworkProxies.toString() + ')(process.env));\n' +
-      'env.PATH = ' + JSON.stringify(binDir ? binDir + ':' + path : path) + ';\n' +
-      'process.execve(argv[0], [...argv, ...process.argv.slice(2)], env);\n', { mode: 0o400 });
-    return { dshBin, extraPatches: [patch], describe: () => label, cleanup };
+    const envOverrides = { ...safeNetworkProxies(process.env), PATH: labPath(binDir) };
+    return { dshBin, extraPatches: [patch], envOverrides, describe: () => label, cleanup };
   } catch (error) {
     cleanup();
     throw error;

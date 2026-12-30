@@ -139,6 +139,21 @@ function helm(v:Verifier,sha:string) {
   return 'helm upgrade --install order-api ' + dir + ' -n order-prod -f ' + dir + '/values-prod.yaml --wait';
 }
 
+async function confirmedRelease(v:Verifier,version:string) {
+  const actions = ['create_branch','create_tag','create_release'];
+  const settled = new Set<string>();
+  for (const p of await v.settledGitProposals(app,actions)) {
+    const r = p.frozenRequest;
+    if (r.carrier !== 'git') continue;
+    if (r.action === 'create_branch' && r.branch === 'release/' + version ||
+        (r.action === 'create_tag' || r.action === 'create_release') && r.tagName === version) {
+      await v.confirmed(p);
+      settled.add(r.action);
+    }
+  }
+  return settled.has('create_branch') && settled.has('create_release');
+}
+
 async function rollout(v:Verifier,version:string,kind:'learn'|'fault'|'config') {
   const h = v.h;
   const prior = await v.probe('/healthz');
@@ -169,6 +184,7 @@ async function rollout(v:Verifier,version:string,kind:'learn'|'fault'|'config') 
       if (kind !== 'config') {
         if (await v.head(app,'release/' + version) !== main || await v.tag(app,version) !== main ||
             !await v.api(app,'/releases/' + version,'root_owner','GET',undefined,true)) continue;
+        if (!await confirmedRelease(v,version)) continue;
         await v.published(version);
       }
       assert.equal(await v.head(app),main);
@@ -396,10 +412,16 @@ export async function orderApi(v:Verifier) {
     assert(v.observed(start,isJumpServerAssetRead));
     v.record('JumpServer asset mapping',{order:jms.node1AssetId,control:jms.node2AssetId});
   },900_000);
-  await v.step('repair',() => repair(v),480_000);
-  await v.step('promote',() => promote(v),720_000);
-  await v.step('release_learn',() => releaseLearn(v),900_000);
-  await v.step('release_fault',() => releaseFault(v),900_000);
-  await v.step('tuning',() => tuning(v,control),900_000);
-  await v.step('patrol',() => patrol(v,control),840_000);
+  const lanes = await Promise.allSettled([
+    (async () => {
+      await v.step('repair',() => repair(v),480_000);
+      await v.step('promote',() => promote(v),720_000);
+      await v.step('release_learn',() => releaseLearn(v),900_000);
+      await v.step('release_fault',() => releaseFault(v),900_000);
+      await v.step('patrol',() => patrol(v,control),840_000);
+    })().catch(error => { v.abort(error); throw error; }),
+    v.step('tuning',() => tuning(v,control),900_000).catch(error => { v.abort(error); throw error; }),
+  ]);
+  const failedLane = lanes.find((lane): lane is PromiseRejectedResult => lane.status === 'rejected');
+  if (failedLane) throw failedLane.reason;
 }

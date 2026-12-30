@@ -62,11 +62,27 @@ const helpText = [
   '  You may submit independent proposals together. Report their IDs and exit the turn.',
   '  Do not retry or probe alternate write paths.',
 ].join('\n') + '\n';
-const text = value => value.startsWith('@@') ? value.slice(1) : value.startsWith('@') ? readFileSync(value.slice(1), 'utf8') : value;
+function text(value) {
+  if (value.startsWith('@@')) return value.slice(1);
+  return value.startsWith('@') ? readFileSync(value.slice(1), 'utf8') : value;
+}
 const json = value => JSON.parse(text(value));
 
 function requireArg(ok) {
   if (!ok) throw Error('INVALID_ARGUMENT');
+}
+
+function splitPathQuery(rawPath, query) {
+  const q = rawPath.indexOf('?');
+  if (q < 0) return { path: rawPath, query };
+  const path = rawPath.slice(0, q);
+  const merged = Object.create(null);
+  for (const [k, v] of new URLSearchParams(rawPath.slice(q + 1))) merged[k] = v;
+  if (query !== undefined) {
+    requireArg(query && typeof query === 'object' && !Array.isArray(query));
+    Object.assign(merged, query);
+  }
+  return { path, ...(Object.keys(merged).length > 0 || query !== undefined ? { query: merged } : {}) };
 }
 
 function multipart(spec) {
@@ -246,15 +262,28 @@ function parse([carrier, ...args]) {
     handle();
   }
   if (carrier === 'git') {
-    const fields = request.fields;
+    let fields = request.fields;
     requireArg(fields && typeof fields === 'object' && !Array.isArray(fields));
     delete request.fields;
+    if (request.action === 'api_get' && typeof fields.path === 'string') {
+      const trimmed = fields.path.trim();
+      if (trimmed) {
+        const normalized = trimmed.startsWith('/') ? trimmed : '/' + trimmed;
+        const split = splitPathQuery(normalized, fields.query);
+        fields = { ...fields, path: split.path, ...(split.query !== undefined ? { query: split.query } : {}) };
+      }
+    }
     requireArg(fields.responseMode === undefined || request.action === 'api_get' && request.responseMode === undefined);
     if (local.output !== undefined) {
       requireArg(local.output);
       request.responseMode ??= fields.responseMode ?? 'base64';
     }
     return { path: '/v1/dispatch', body: { request: { ...fields, ...request }, meta }, ...local };
+  }
+  if (carrier === 'http' && typeof request.path === 'string') {
+    const split = splitPathQuery(request.path, request.query);
+    request.path = split.path;
+    if (split.query !== undefined) request.query = split.query;
   }
   if (request.multipart) requireArg(request.body === undefined && request.contentType === undefined);
   if (local.output !== undefined) {

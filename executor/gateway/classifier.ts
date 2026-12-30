@@ -85,11 +85,23 @@ function hasSuspiciousCliArgs(args: readonly string[], allowOutputFormat = false
 }
 
 export function isRead(request: GatewayActionRequest) {
+  if (request.carrier === 'plan') return false;
   if (request.carrier === 'http') return request.method === 'GET' || request.method === 'HEAD';
   if (request.carrier === 'git') return request.action === 'api_get';
   if (request.carrier === 'sql') return true;
   return request.readOnly !== false && request.stdin === undefined &&
     (request.carrier !== 'cli' || !Object.keys(request.env ?? {}).length);
+}
+
+export function isStrictRead(request: GatewayActionRequest): boolean {
+  switch (request.carrier) {
+    case 'plan': return false;
+    case 'http': return (request.method === 'GET' || request.method === 'HEAD') && request.readOnly !== false;
+    case 'git': return request.action === 'api_get';
+    case 'sql': return true;
+    case 'ssh': return request.readOnly === true && request.stdin === undefined;
+    case 'cli': return request.readOnly === true && request.stdin === undefined && !Object.keys(request.env ?? {}).length;
+  }
 }
 
 export function classifyRequest({ service, request: r, owner, hub, hubRepoIds, repoAliases, meta = {} }: {
@@ -123,6 +135,7 @@ export function classifyRequest({ service, request: r, owner, hub, hubRepoIds, r
   if (hub && !hub.isBootstrap && environment && Object.hasOwn(projects, project) &&
       !Object.hasOwn(projects[project].environments, environment))
     return deny('UNKNOWN_ENVIRONMENT');
+  if (r.carrier === 'plan' && service.kind === 'plan') return gated();
   const rules = hub?.governance.autoApprove ?? [];
   try {
     if (r.carrier === 'http' && service.kind === 'http') {
@@ -143,8 +156,9 @@ export function classifyRequest({ service, request: r, owner, hub, hubRepoIds, r
       const unsafe = /[;&|><\x60$\r\n\0]|\b(?:system|exec|popen)\s*\(/.test(r.command) ||
         /--(?:exec|kubeconfig|server|context|output-file|output-dir)\b/.test(cmd) ||
         /(?:--output\b|(?:^|\s)-o\b)(?!(?:=|\s+)(?:json|yaml|yml|wide|name|table|text)(?=\s|$))/.test(cmd);
-      if (isRead(r) && !unsafe && service.readCommandPrefixes.some(p => cmd === p || cmd.startsWith(p + ' ') || cmd.startsWith(p + '\t')))
-        return auto();
+      const permitted = service.readCommands?.includes(r.command) ??
+        service.readCommandPrefixes.some(p => cmd === p || cmd.startsWith(p + ' ') || cmd.startsWith(p + '\t'));
+      if (isRead(r) && !unsafe && permitted) return auto();
       return r.readOnly === true ? deny('READ_ONLY_NOT_PERMITTED') : gated();
     }
     if (r.carrier === 'cli' && service.kind === 'cli') {

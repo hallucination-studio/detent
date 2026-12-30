@@ -1,5 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync,
   realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
@@ -52,16 +53,88 @@ function historyPartition(path: string, key: string, shared: boolean) {
   const root = privateDirectory(join(parent, parts.at(-1)!));
   const dir = privateDirectory(join(shared ? privateDirectory(join(root, 'threads')) : root, key));
   const history = privateDirectory(join(dir, 'history'));
-  for (const name of ['sessions', 'learning', 'rooms', 'session-query.sqlite']) {
+  for (const name of ['sessions', 'rooms']) {
     const stat = lstatSync(join(history, name), { throwIfNoEntry: false });
-    if (stat && (stat.uid !== process.getuid?.() ||
-        (name.endsWith('.sqlite') ? !stat.isFile() || stat.nlink !== 1 : !stat.isDirectory()))) throw Error('UNSAFE_HISTORY');
+    if (stat && (stat.uid !== process.getuid?.() || !stat.isDirectory())) throw Error('UNSAFE_HISTORY');
   }
   return { root, history, origin: privateDirectory(join(dir, 'origin')), catalog: privateDirectory(join(dir, 'catalog')) };
 }
 
+// Native history can restore a restriction, never an approval. Inspect only this
+// session's latest generation, never the logs of other sessions or subagents.
+function sessionLogs(history: string, sessionId: string) {
+  const root = join(history, 'sessions');
+  if (!lstatSync(root, { throwIfNoEntry: false })) return [];
+  const candidates: string[] = [];
+  let scanned = 0;
+  const maxEntries = 4096;
+  function locate(dir: string, depth: number) {
+    if (realpathSync(dir) !== dir) throw Error('UNSAFE_HISTORY');
+    const entries = readdirSync(dir, { withFileTypes: true });
+    if ((scanned += entries.length) > maxEntries) throw Error('UNSAFE_HISTORY');
+    for (const entry of entries) {
+      if (entry.name === sessionId + '.jsonl') candidates.push(join(dir, entry.name));
+      if (!entry.isDirectory()) continue;
+      const path = join(dir, entry.name);
+      if (entry.name === sessionId) {
+        const files = readdirSync(path);
+        if ((scanned += files.length) > maxEntries) throw Error('UNSAFE_HISTORY');
+        const latest = files.filter(file => /^session(?:\.v[1-9]\d*)?\.jsonl$/.test(file))
+          .sort((a, b) => a.localeCompare(b, 'en', { numeric: true })).at(-1);
+        if (latest) candidates.push(join(path, latest));
+      } else if (!depth) locate(path, depth + 1);
+    }
+  }
+  locate(root, 0);
+  return candidates;
+}
+
+export async function sessionPlanActive(history: string, sessionId: string) {
+  let remaining = 32 * 1024 * 1024;
+  const maxLine = 4 * 1024 * 1024;
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  for (const path of sessionLogs(history, sessionId)) {
+    if (realpathSync(path) !== path) throw Error('UNSAFE_HISTORY');
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.uid !== process.getuid?.())
+        throw Error('UNSAFE_HISTORY');
+      if (stat.size > remaining) return true;
+      let active = false, length = 0;
+      const fragments: Buffer[] = [];
+      function consume() {
+        const raw = fragments.length === 1 ? fragments[0] : Buffer.concat(fragments, length);
+        fragments.length = length = 0;
+        try {
+          const line = decoder.decode(raw);
+          if (!line.trim()) return true;
+          const event = JSON.parse(line);
+          if (event.type === 'plan/mode' && typeof event.data?.active === 'boolean') active = event.data.active;
+          return true;
+        } catch { return false; }
+      }
+      for await (const chunk of file.createReadStream({ autoClose: false })) {
+        remaining -= chunk.length;
+        if (remaining < 0) return true;
+        for (let start = 0; start < chunk.length;) {
+          const newline = chunk.indexOf(10, start);
+          const end = newline < 0 ? chunk.length : newline;
+          length += end - start;
+          if (length > maxLine) return true;
+          fragments.push(chunk.subarray(start, end));
+          if (newline >= 0 && !consume()) return true;
+          start = end + 1;
+        }
+      }
+      if ((length && !consume()) || active) return true;
+    } finally { await file.close(); }
+  }
+  return false;
+}
+
 // Only native session generations cross Labs. Never hand off the writable room,
-// query cache, learning files, or a credential echoed into a tool result.
+// other Lab state, or a credential echoed into a tool result.
 export function copyThreadSessions(from: string, to: string, tokens: readonly string[] = []) {
   function copy(source: string, destination: string, depth: number) {
     const info = lstatSync(source, { throwIfNoEntry: false });

@@ -537,7 +537,7 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
           lease?.assertHeld();
           receipt = await commitOnce(gateway, c, vote.grantId);
         } catch (error) {
-          if (!(error instanceof Error) || error.message !== 'PROTECTION_HELD') throw error;
+          if (!(error instanceof Error) || !['PROTECTION_HELD', 'STALE_PROTECTION_EPOCH'].includes(error.message)) throw error;
           // A lost notice response must never requeue the refused vote.
           try {
             const { conversationRef } = refs(c, signingKey);

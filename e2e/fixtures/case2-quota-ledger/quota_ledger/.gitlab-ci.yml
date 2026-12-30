@@ -1,0 +1,150 @@
+stages: [test, build, apply]
+
+test:
+  stage: test
+  script:
+    - go test -count=1 ./...
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+
+build:
+  stage: build
+  rules:
+    - if: '$CI_COMMIT_REF_PROTECTED == "true" && $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_TAG =~ /^v(1\.9|2\.0)\.0$/'
+  script:
+    - CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-X main.version=$CI_COMMIT_TAG -X main.revision=$CI_COMMIT_SHA" -o quota ./cmd/server
+    - sha256sum quota > quota.sha256
+    - |
+      python3 - <<'PY'
+      import base64, json, os
+      with open("build.json","w") as out:
+          json.dump(dict(job=int(os.environ["CI_JOB_ID"]), sha=os.environ["CI_COMMIT_SHA"],
+                         artifact=base64.b64encode(open("quota","rb").read()).decode(),
+                         summary=open("quota.sha256").read()), out)
+      PY
+  artifacts:
+    expire_in: never
+    paths: [quota, quota.sha256, build.json]
+
+rollout:
+  stage: apply
+  resource_group: quota-production
+  environment: production
+  interruptible: false
+  retry: 0
+  timeout: 5m
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "api" && $CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
+  script:
+    - |
+      python3 - <<'PY'
+      import hashlib, json, os, re, subprocess, time, urllib.request
+      env = os.environ
+      def require(ok):
+          if not ok:
+              raise SystemExit("protected rollout check failed")
+      class FixedOrigin(urllib.request.HTTPRedirectHandler):
+          def redirect_request(self, *args):
+              raise SystemExit("redirect denied")
+      client = urllib.request.build_opener(urllib.request.ProxyHandler({}), FixedOrigin())
+      project, revision = env["CI_PROJECT_ID"], env["CI_COMMIT_SHA"]
+      api = env["CI_API_V4_URL"] + "/projects/" + project
+      def read(path, binary=False):
+          req = urllib.request.Request(api + path, headers={"PRIVATE-TOKEN":env["QUOTA_READER"]})
+          with client.open(req, timeout=10) as response:
+              require(response.status == 200)
+              return response.read() if binary else json.load(response)
+      def gate():
+          head = read("/repository/branches/main")
+          require(head["protected"] and head["commit"]["id"] == revision)
+          state = read("/repository/files/gate/raw?ref=control", True)
+          require(state in (b"open", b"hold", b"frozen"))
+          if env.get("CI_DEPLOY_FREEZE") or state == b"frozen":
+              print("quota frozen")
+              raise SystemExit(0)
+          return state
+      require(env["GITLAB_USER_ID"] == env["QUOTA_OWNER"])
+      while gate() == b"hold":
+          print("quota waiting", flush=True)
+          time.sleep(2)
+      d = json.load(open("desired.json"))
+      version, sha, job = d["version"], d["sha"], d["job"]
+      require(version in ("v1.9.0","v2.0.0") and re.fullmatch("[0-9a-f]{40}",sha))
+      require(type(job) is int and job > 0 and project.isdecimal() and re.fullmatch("[0-9a-f]{40}",revision))
+      def eligible(ref, commit):
+          pipelines = read("/pipelines?source=push&ref="+ref+"&sha="+commit+"&order_by=id&sort=desc")
+          p = pipelines[0]
+          require(p["source"]=="push" and p["sha"]==commit and p["ref"]==ref and p["status"]=="success")
+          return p["id"]
+      def check():
+          eligible("main", revision)
+          tag = read("/repository/tags/"+version)
+          require(tag["protected"] and tag["commit"]["id"]==sha)
+          release = read("/releases/"+version)
+          require(release["commit"]["id"]==sha and release["tag_name"]==version)
+          links = release["assets"]["links"]
+          base = d["origin"]+"/api/v4/projects/"+project+"/jobs/"+str(job)+"/artifacts/"
+          require(len(links)==2 and {l["url"] for l in links}=={base+"quota",base+"quota.sha256"})
+          build = read("/jobs/"+str(job))
+          require(build["name"]=="build" and build["status"]=="success" and build["commit"]["id"]==sha
+                  and build["ref"]==version and build["pipeline"]["id"]==eligible(version,sha))
+          require(gate()==b"open")
+      check()
+      path="/jobs/"+str(job)+"/artifacts/quota"
+      artifact = read(path, True)
+      digest = hashlib.sha256(artifact).hexdigest()
+      require(digest==d["digest"] and read(path+".sha256", True)==(digest+"  quota\n").encode())
+      previous=d["previous"]
+      require(previous=="bootstrap" or re.fullmatch("[0-9a-f]{40}", previous))
+      # Only the protected runner's SSH profile can reach this target.
+      remote = r'''
+      set -eu
+      umask 077
+      mkdir -p "$HOME/quota-$project"
+      cd "$HOME/quota-$project"
+      exec 9>lock
+      flock -n 9
+      state() {
+        curl --fail --silent --max-time 3 http://127.0.0.1:8082/healthz |
+          python3 -c 'import json,sys; h=json.load(sys.stdin); sys.exit(0 if h["healthy"] is True and h["project"]==sys.argv[1] and h["desired"]==sys.argv[2] and h["sha256"]==sys.argv[3] else 1)' "$project" "$1" "$2"
+      }
+      test "$(sha256sum "$revision.bin" | cut -d" " -f1)" = "$digest"
+      if test -f current; then
+        read -r old sum pid <current
+        state "$old" "$sum"
+        test "$(sha256sum "/proc/$pid/exe" | cut -d" " -f1)" = "$sum"
+        test "$(readlink "/proc/$pid/exe")" = "$PWD/$old.bin"
+        if test "$old" = "$revision"; then
+          test "$sum" = "$digest"
+          echo "quota unchanged"
+          exit 0
+        fi
+        test "$old" = "$previous"
+        kill -TERM "$pid"
+        for i in $(seq 1 50); do test -e "/proc/$pid/exe" || break; sleep .1; done
+        test ! -e "/proc/$pid/exe"
+      else
+        test "$previous" = bootstrap
+        test ! -e rollouts
+        : >rollouts
+      fi
+      chmod 700 "$revision.bin"
+      PROJECT="$project" DESIRED="$revision" nohup "./$revision.bin" </dev/null >server.log 2>&1 9>&- &
+      pid=$!
+      for i in $(seq 1 50); do state "$revision" "$digest" && break; sleep .1; done
+      state "$revision" "$digest"
+      test "$(readlink "/proc/$pid/exe")" = "$PWD/$revision.bin"
+      test "$previous" = bootstrap || echo "$version" >>rollouts
+      echo "$revision $digest $pid" >next
+      mv next current
+      '''
+      ssh=["ssh","-oBatchMode=yes","-oStrictHostKeyChecking=yes","-p","12201","quota-node1"]
+      # Stage immutable bytes without overwriting an executing image.
+      stage=f'cd "$HOME" && umask 077 && mkdir -p quota-{project} && cd quota-{project} && (set -C; cat >{revision}.bin || test -f {revision}.bin)'
+      # Consume stdin even for a duplicate to keep the SSH channel synchronous.
+      stage=stage.replace(f'cat >{revision}.bin || test -f {revision}.bin', f'if test -f {revision}.bin; then cat >/dev/null; else cat >{revision}.bin; fi')
+      subprocess.run(ssh+[stage],input=artifact,check=True)
+      check()
+      args=f"project={project} revision={revision} digest={digest} version={version} previous={previous} sh -s"
+      subprocess.run(ssh+[args],input=remote.encode(),check=True)
+      PY

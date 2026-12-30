@@ -11,6 +11,11 @@ import { MAX_BODY } from './ingress/adapter.js'
 import { createGitLabAdapter, type GitLabIngressDeps } from './ingress/gitlab.js'
 import { createImAdapter, type ImDeps } from './ingress/im.js'
 import { createIngressServer, type Admission } from './ingress/server.js'
+import { GitLabClient, LocalScrubbedRunner, type Action, type Binding, type MutationServices, type ToolDeps, type ToolScope, type WorkspaceRunner } from './tools/index.js'
+import type { Inventory } from './tools/prometheus.js'
+import type { RecipeServices } from './tools/recipe.js'
+import { same } from './tools/scope.js'
+import type { AuditSource } from './tools/settlement.js'
 
 export function report(error:unknown) {
   console.error(JSON.stringify(safeError(error)))
@@ -192,6 +197,85 @@ export interface ServiceDeps {
   fetch?: typeof globalThis.fetch
   integrations?: Integrations
   openHost?: DispatcherDeps['openHost']
+  runner?(binding:Binding): WorkspaceRunner | undefined
+  audit?(binding:Binding): AuditSource | undefined
+  inventory?(binding:Binding): Inventory | undefined
+  mutations?: Pick<MutationServices,'branch'|'publisher'|'approvedStatus'>
+  recipes?: Omit<RecipeServices,'resolveRecipe'>
+}
+
+const knownActions = new Set<Action>([
+  'read_repo','publish_patch','upsert_mr','read_pipeline','read_trace','reply',
+  'run_checks','run_recipe','settlement_audit','prometheus_probe','read_thread',
+])
+
+function createGitLabClients(config:Config, tokens:(id:string)=>string[], fetcher?:typeof globalThis.fetch) {
+  const byProject = new Map<string, GitLabClient>()
+  for (const b of config.enrollments) {
+    const token = tokens(b.installationId)[0]!
+    const client = new GitLabClient({
+      instance: b.instance, origin: b.instance, project: b.project,
+      projectId: b.projectId, botId: b.botId, token, hubBranch: b.protectedRef,
+    }, fetcher)
+    byProject.set(b.project, client)
+  }
+  return (target:Binding) => {
+    const client = byProject.get(target.project)
+    return client && same(client.binding, target) ? client : undefined
+  }
+}
+
+function buildHostTools(
+  config:Config,
+  store:Pick<Store,'beginMutation'|'confirmMutation'|'assertLease'>,
+  catalog:Pick<HubCatalog,'resolveRecipe'>,
+  gitlabFor:(target:Binding)=>GitLabClient|undefined,
+  defaultRunner:WorkspaceRunner,
+  deps:ServiceDeps,
+): NonNullable<DispatcherDeps['hostTools']> {
+  return (batch) => {
+    const binding = config.enrollments.find(b => b.project === batch.project &&
+      b.instance === batch.route.instance && b.projectId === batch.route.projectId)
+    if (!binding) return { allow: [] }
+    const allow = binding.capabilities.filter((name): name is Action => knownActions.has(name as Action))
+    const classification = batch.classification === 'restricted' ? 'restricted' as const : 'ordinary' as const
+    const reply = batch.route.kind === 'issue' || batch.route.kind === 'mr'
+      ? { kind: batch.route.kind, iid: batch.route.threadId }
+      : undefined
+    const target: Binding = { instance: binding.instance, project: binding.project, projectId: binding.projectId }
+    const scope: ToolScope = {
+      route: batch.route, project: batch.project, lease: batch.lease, batchId: batch.id,
+      revision: batch.revision, classification, capabilities: allow,
+      ...(reply ? { reply } : {}),
+      grants: allow.map(action => ({
+        batchId: batch.id, action, target, resource: batch.route.threadId,
+      })),
+    }
+    const tools: ToolDeps = {
+      gitlab: gitlabFor,
+      runner: targetBinding => same(targetBinding, target) ? (deps.runner?.(targetBinding) ?? defaultRunner) : undefined,
+      audit: deps.audit,
+      inventory: deps.inventory,
+      mutations: {
+        reserve: async (_call, key) => { await store.beginMutation(batch, key) },
+        confirm: async (_call, key) => { await store.confirmMutation(batch, key) },
+        branch: deps.mutations?.branch,
+        publisher: deps.mutations?.publisher,
+        approvedStatus: deps.mutations?.approvedStatus,
+      },
+      ...(deps.recipes ? { recipes: {
+        ...deps.recipes,
+        resolveRecipe: async (project, revision, name) => {
+          const recipe = await catalog.resolveRecipe(project, revision, name)
+          if (!recipe?.approvedArgs || !recipe.requiredEvidence) return undefined
+          return { ...recipe, approvedArgs: recipe.approvedArgs, requiredEvidence: recipe.requiredEvidence }
+        },
+      } } : {}),
+      resolveScope: agent => agent.session.id === batch.lease.sessionId ? scope : null,
+      assertScope: async s => { await store.assertLease(s.lease, s.batchId) },
+    }
+    return { allow, tools }
+  }
 }
 
 export async function startService(config:Config,signal:AbortSignal,deps:ServiceDeps={}) {
@@ -207,17 +291,37 @@ export async function startService(config:Config,signal:AbortSignal,deps:Service
   try {
     await store.migrate()
     if(signal.aborted) return
+    const gitlabFor=createGitLabClients(config,tokens,deps.fetch)
     const loader=createGitLabProtectedRefLoader({fetch:deps.fetch,token(instance,target){
       const binding=config.enrollments.find(b=>b.instance===instance && b.hubProjectId===target.hubProjectId &&
         b.protectedRef===target.protectedRef)
       check(binding,'NOT_BOUND')
       return tokens(binding.installationId)[0]!
     }})
-    const catalog=hub=new HubCatalog({repository:store.hub,enrollments:config.enrollments,loader})
+    const correlate=async (binding:Enrollment,pipelineId:string)=>{
+      const client=gitlabFor({instance:binding.instance,project:binding.project,projectId:binding.projectId})
+      check(client,'NOT_BOUND')
+      return client.correlatePipeline(pipelineId)
+    }
+    const catalog=hub=new HubCatalog({repository:store.hub,enrollments:config.enrollments,loader,correlate})
     await catalog.refresh()
-    const server=httpServer(config,createAdmission(store),secrets,deps.integrations)
+    const integrations:Integrations={
+      im:deps.integrations?.im,
+      readHuman:deps.integrations?.readHuman ?? ((binding,request)=>{
+        const client=gitlabFor({instance:binding.instance,project:binding.project,projectId:binding.projectId})
+        return client ? client.readHuman(request) : Promise.resolve(null)
+      }),
+      transitionId:deps.integrations?.transitionId ?? ((binding,event,facts)=>{
+        const client=gitlabFor({instance:binding.instance,project:binding.project,projectId:binding.projectId})
+        return client ? client.transitionId(event,facts) : Promise.resolve(null)
+      }),
+    }
+    const defaultRunner=new LocalScrubbedRunner({trustedDevelopment:config.mode==='dev'})
+    const hostTools=buildHostTools(config,store,catalog,gitlabFor,defaultRunner,deps)
+    const server=httpServer(config,createAdmission(store),secrets,integrations)
     const dispatcher=createDispatcher({repositories:store,modelConfig:config.modelConfig,
-      skillRoots:catalog.skillRoots.bind(catalog),decide:catalog.decide.bind(catalog),openHost:deps.openHost})
+      skillRoots:catalog.skillRoots.bind(catalog),decide:catalog.decide.bind(catalog),
+      openHost:deps.openHost,hostTools})
     await serve(server,config.port,store,catalog,dispatcher,signal)
   } finally {
     try {await hub?.dispose()} finally {await store.close()}

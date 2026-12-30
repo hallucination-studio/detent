@@ -1,9 +1,12 @@
 import { once } from 'node:events'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { expect, it, vi } from 'vitest'
 import { cli } from '../../src/cli.js'
 import { loadConfig } from '../../src/config.js'
-import { createAdmission, httpServer, routePending, serve } from '../../src/main.js'
+import { createAdmission, httpServer, routePending, serve, startService } from '../../src/main.js'
 import { runCli } from '../../src/ingress/cli.js'
 import type { Envelope } from '../../src/contracts/domain.js'
 import type { Store } from '../../src/db/index.js'
@@ -138,4 +141,51 @@ it('stops the dispatcher once and closes HTTP on planned drain',async()=>{
   expect(stop).toHaveBeenCalledTimes(1)
   expect(server.listening).toBe(false)
   expect(pending).toHaveBeenCalledTimes(1)
+})
+
+it('wires scoped GitLab tools, runner, and mutations into the default startService dispatcher',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'detent-wire-'))
+  try {
+    const hooks=join(root,'hooks.json'), tokens=join(root,'gitlab.json'), secret=randomUUID(), token=randomUUID()
+    const sha='a'.repeat(40), sessionId=randomUUID()
+    const wired={...binding,capabilities:['read_repo','run_checks','reply','unknown_cap']}
+    await writeFile(hooks,JSON.stringify({lab:[secret]}),{mode:0o600})
+    await writeFile(tokens,JSON.stringify({lab:token}),{mode:0o600})
+    const cfg=loadConfig({...env,DETENT_HOOK_SECRETS_FILE:hooks,DETENT_GITLAB_TOKEN_FILE:tokens,
+      DETENT_ENROLLMENTS:JSON.stringify([wired])})
+    cfg.port=0
+    const stop=new AbortController()
+    const claimed={id:randomUUID(),lease:{routeId:1n,sessionId,bootId:'boot',epoch:1n},
+      route:{instance:binding.instance,projectId:binding.projectId,kind:'mr' as const,threadId:'7'},
+      project:'demo',revision:'bootstrap',policyRevision:'bootstrap',activeRevision:null,origin:'dev-cli' as const,
+      eventIds:[1n],attempts:1,delivered:false,recovery:[],classification:'private',replyBinding:null,
+      envelopes:[{key:'e',installationId:'lab',instance:binding.instance,projectId:binding.projectId,project:'demo',
+        receivedAt:'2026-01-01T00:00:00Z',event:'dev' as const,origin:'dev-cli' as const,
+        thread:{instance:binding.instance,projectId:binding.projectId,kind:'mr' as const,threadId:'7'},
+        providerObject:{kind:'dev',id:sha},evidence:{sha}}]}
+    const store={migrate:async()=>{},close:async()=>{},pending:async()=>[],defer:vi.fn(),routeEvent:vi.fn(),
+      hub:{active:async()=>({generation:0n,revision:null,blocked:false}),cas:async()=>true},
+      claim:vi.fn<Store['claim']>().mockImplementationOnce(async bootId=>({...claimed,lease:{...claimed.lease,bootId}})).mockResolvedValue(null),
+      assertLease:vi.fn(async()=>{}),renew:vi.fn(async()=>{}),release:vi.fn(async()=>{}),
+      history:{scoped:vi.fn()},saveMessage:vi.fn(async(_,m)=>m),saveRecovery:vi.fn(async(_,m)=>m),
+      lookupWake:vi.fn(async()=>'missing' as const),markDelivered:vi.fn(async()=>{}),
+      beginMutation:vi.fn(async()=>{}),confirmMutation:vi.fn(async()=>{}),
+      settle:vi.fn(async()=>{stop.abort();return 'retryable' as const})} as unknown as Store
+    let capturedHostDeps: Parameters<NonNullable<Parameters<typeof startService>[2]>['openHost'] & ((...args:any[])=>any)>[1] | undefined
+    const fetcher:typeof fetch=async input=>{
+      const url=new URL(String(input))
+      return Response.json(url.pathname.includes('/branches/')?{protected:true,commit:{id:sha}}:[])
+    }
+    await startService(cfg,stop.signal,{connect:async()=>store,fetch:fetcher,openHost:async(_batch,hostDeps)=>{
+      capturedHostDeps=hostDeps
+      return {admit(){},followup(){},flush:async()=>{},idle:async()=>{},log:async()=>[],close:async()=>{}}
+    }})
+    expect(capturedHostDeps?.allow).toEqual(['read_repo','run_checks','reply'])
+    expect(capturedHostDeps?.tools?.gitlab?.({instance:binding.instance,project:'demo',projectId:'17'})).toBeDefined()
+    expect(capturedHostDeps?.tools?.gitlab?.({instance:binding.instance,project:'other',projectId:'99'})).toBeUndefined()
+    expect(capturedHostDeps?.tools?.runner?.({instance:binding.instance,project:'demo',projectId:'17'})).toBeDefined()
+    const scope=await capturedHostDeps?.tools?.resolveScope({session:{id:sessionId}} as never)
+    expect(scope).toMatchObject({project:'demo',classification:'ordinary',capabilities:['read_repo','run_checks','reply'],reply:{kind:'mr',iid:'7'}})
+    expect(await capturedHostDeps?.tools?.resolveScope({session:{id:randomUUID()}} as never)).toBeNull()
+  } finally {await rm(root,{recursive:true,force:true})}
 })

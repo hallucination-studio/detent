@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto'
 import {z} from 'zod'
+import {type ThreadKey} from '../contracts/domain.js'
 import {decimal,ensure,label,parse,redact,safeError,safeText,same,sha,ToolError,type Binding,type Guard,type Invocation,type ReplyTarget} from './scope.js'
 import {filePath,patch,validateFiles,type SourceFile} from './runner.js'
 
@@ -9,7 +10,7 @@ const ref=z.string().max(180).regex(/^[A-Za-z0-9][A-Za-z0-9_.\/-]*$/).refine(s=>
 const author=z.object({id,bot:z.boolean().optional()})
 const mr=z.object({id,iid:id,project_id:id,source_project_id:id,target_project_id:id,source_branch:ref,target_branch:ref,sha,state:z.string(),author,title:z.string(),description:z.string().nullable()})
 const pipeline=z.object({id,project_id:id,sha,ref,status:label})
-const issue=z.object({id,iid:id,project_id:id,title:z.string(),description:z.string().nullable(),author,created_at:z.string(),updated_at:z.string()})
+const issue=z.object({id,iid:id,project_id:id,title:z.string(),description:z.string().nullable(),author,assignees:z.array(author).optional(),created_at:z.string(),updated_at:z.string()})
 const note=z.object({id,author,body:z.string(),system:z.boolean(),created_at:z.string(),updated_at:z.string(),noteable_id:id,noteable_type:z.enum(['Issue','MergeRequest'])})
 const branch=z.object({name:ref,protected:z.boolean(),commit:z.object({id:sha})})
 const treeEntry=z.object({path:filePath,type:z.enum(['tree','blob']),mode:z.enum(['040000','100644','100755']),id:sha})
@@ -132,6 +133,45 @@ export class GitLabClient {
  const linked=parse(z.array(z.object({id,sha,ref})),await this.#request('merge_requests/'+m.iid+'/pipelines?per_page=100',{...opts,page:true}))
  ensure(linked.some(v=>v.id===p.id&&v.sha===expected&&v.ref===source),'CONFLICT')
  return {iid:m.iid,id:m.id,sha:m.sha}
+ }
+ async correlatePipeline(pipelineId:string,opts:Pick<Options,'signal'|'guard'>={}){
+ const p=parse(pipeline,await this.#request('pipelines/'+iidSchema(pipelineId),opts))
+ ensure(p.id===pipelineId&&p.project_id===this.binding.projectId,'CONFLICT')
+ const list=parse(z.array(mr),await this.#request('merge_requests'+query({state:'opened',source_branch:p.ref,per_page:'100'}),{...opts,page:true}))
+ const matches=[]
+ for(const m of list){
+  if(m.project_id!==this.binding.projectId||m.source_project_id!==this.binding.projectId||m.target_project_id!==this.binding.projectId||m.state!=='opened')continue
+  if(m.sha!==p.sha||m.source_branch!==p.ref)continue
+  matches.push({projectId:this.binding.projectId,pipelineId:p.id,sha:p.sha,ref:p.ref,iid:m.iid,current:true,status:p.status})
+ }
+ return matches
+ }
+ async readHuman(request:{projectId:string;kind:'note'|'issue';id:string;thread:ThreadKey;authorId:string;updatedAt:string},opts:Pick<Options,'signal'|'guard'>={}){
+ if(request.projectId!==this.binding.projectId||request.thread.instance!==this.binding.instance||request.thread.projectId!==this.binding.projectId)return null
+ if(request.thread.kind!=='issue'&&request.thread.kind!=='mr')return null
+ const member=await this.membership(request.authorId,opts)
+ const target:ReplyTarget={kind:request.thread.kind,iid:request.thread.threadId}
+ if(request.kind==='note'){
+  const n=await this.getNote(target,request.id,opts)
+  if(n.author.id!==request.authorId||n.system)return null
+  return {...request,text:n.body,createdAt:n.created_at,updatedAt:n.updated_at,active:true,accessLevel:member.accessLevel,account:n.author.bot?'bot' as const:'human' as const,original:!n.system}
+ }
+ const raw=await this.#request(parent(target),opts)
+ const obj=parse(issue,raw)
+ if(obj.project_id!==this.binding.projectId||obj.id!==request.id||obj.author.id!==request.authorId)return null
+ const assignedToBot=(obj.assignees??[]).some(a=>a.id===this.botId)
+ return {...request,text:this.#clean(obj.description??''),createdAt:obj.created_at,updatedAt:obj.updated_at,active:true,accessLevel:member.accessLevel,account:obj.author.bot?'bot' as const:'human' as const,original:true,assignedToBot}
+ }
+ async transitionId(event:'push'|'pipeline',facts:Readonly<Record<string,string>>,opts:Pick<Options,'signal'|'guard'>={}){
+ if(event==='pipeline'){
+  const p=parse(pipeline.extend({updated_at:z.string().optional()}),await this.#request('pipelines/'+iidSchema(facts.id??''),opts))
+  if(p.project_id!==this.binding.projectId)return null
+  return p.updated_at??`${p.id}:${p.sha}:${p.status}`
+ }
+ const refName=facts.ref?.startsWith('refs/heads/')?facts.ref.slice('refs/heads/'.length):facts.ref
+ if(!refName||!facts.id)return null
+ const b=await this.#branch(refName,opts)
+ return b.commit.id===facts.id?`${facts.before??''}:${facts.id}:${facts.ref}`:null
  }
  async #branch(name:string,opts:Options){
  const b=parse(branch,await this.#request('repository/branches/'+enc(parse(ref,name)),opts))

@@ -3,7 +3,7 @@ import {mkdtemp,rm,mkdir,writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join,dirname} from 'node:path'
 import {z} from 'zod'
-import {ensure,parse,redact,safeError,sha,ToolError,type Guard} from './scope.js'
+import {ensure,parse,redact,safeError,sha,ToolError,type Guard,type Invocation} from './scope.js'
 
 export const filePath=z.string().max(240).regex(/^[A-Za-z0-9._/-]+$/).refine(p=>p.split('/').every(s=>s&&!/^\.{1,2}$/.test(s)&&!s.endsWith('.')&&!/^(?:\.git|\.ssh|\.aws|\.kube|\.netrc|\.npmrc|\.env(?:\..*)?|credentials.*|id_(?:rsa|ed25519)|.*\.(?:pem|p12|key))$/i.test(s)))
 const content=z.string().max(262144).refine(v=>!v.includes('\0')&&Buffer.byteLength(v)<=262144&&v.isWellFormed())
@@ -82,4 +82,18 @@ export class LocalScrubbedRunner implements WorkspaceRunner {
  return result
  }catch(e){throw safeError(e)}finally{await rm(root,{recursive:true,force:true,maxRetries:2}).catch(()=>{throw new ToolError('UNAVAILABLE')})}
  }
+}
+
+export const checksInput=z.strictObject({check:checkId,sha,patch:patch.optional()})
+export async function runChecks(call:Invocation,args:z.infer<typeof checksInput>,runner:WorkspaceRunner,stage:()=>Promise<SourceFile[]>){
+ const input=parse(checksInput,args)
+ await call.guard()
+ const files=new Map(validateFiles(await stage()).map(f=>[f.path,f]))
+ for(const f of input.patch??[])files.set(f.path,f)
+ ensure(!call.scope.child)
+ await call.guard()
+ const result=parse(checkResult,await runner.run({check:input.check,sha:input.sha,files:validateFiles([...files.values()]),signal:call.signal,guard:call.guard}))
+ await call.guard()
+ ensure(result.sha===input.sha&&result.check===input.check)
+ return {...result,output:call.scope.classification==='restricted'?'':redact(result.output)}
 }

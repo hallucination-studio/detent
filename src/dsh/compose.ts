@@ -21,9 +21,6 @@ import { MysqlPersistence, readLog, type History } from './mysql-persistence.js'
 import { registerTools, type ToolDeps } from '../tools/index.js'
 
 import { childPreset } from '../tools/recipe.js'
-export { childPreset }
-
-export type { ModelConfig } from '../config.js'
 
 export interface HostDeps {
   history: History

@@ -5,7 +5,7 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { envelopeSchema, shaSchema, type Envelope, type Outcome, type SafeJSON, type ThreadKey, type WakeDecision } from '../contracts/domain.js'
 import type { ClaimedBatch, Store } from '../db/index.js'
 import { inboxProjection } from '../db/delivery.js'
-import type { ModelConfig } from '../config.js'
+import type { Mode, ModelConfig } from '../config.js'
 import { createDshHost, type DshHost, type HostDeps } from './compose.js'
 import { bindHistory } from './mysql-persistence.js'
 import { restoreMessage, wakeMessage } from './sources.js'
@@ -18,6 +18,7 @@ export interface DispatcherDeps {
   repositories: Repositories
   skillRoots(project:string, revision:string): Promise<readonly string[]>
   modelConfig?: ModelConfig
+  mode?: Mode
   openHost?(batch:ClaimedBatch, deps:HostDeps): Promise<DshHost>
   hostTools?(batch:ClaimedBatch, signal:AbortSignal): { allow:readonly string[]; tools?:ToolDeps }
   decide?(envelope:Envelope): Promise<WakeDecision>
@@ -106,6 +107,7 @@ async function dispatch(deps:DispatcherDeps,b:ClaimedBatch,signal:AbortSignal,ch
   const scopedTools=deps.hostTools?.(b,signal)
   const hostDeps:HostDeps={
     signal,skillRoots,modelConfig:deps.modelConfig,
+    ...(deps.mode !== undefined ? {mode:deps.mode} : {}),
     history:bindHistory(db.history.scoped(b.lease,b.project,b.id),b.lease.sessionId),
     allow:scopedTools?.allow ?? [],
     ...(scopedTools?.tools ? {tools:scopedTools.tools} : {}),

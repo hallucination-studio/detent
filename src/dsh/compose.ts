@@ -8,6 +8,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import Llm, { type LlmAdapter, type UserMessage } from '@deepseek-ai/dsh-llm'
 import Auth from '@deepseek-ai/dsh-deepseek-auth'
 import * as official from '@deepseek-ai/dsh-llm-deepseek-api-key'
+import * as piAi from '@deepseek-ai/dsh-llm-pi-ai'
 import Prompt from '@deepseek-ai/dsh-system-prompt'
 import Tools from '@deepseek-ai/dsh-tools'
 import * as native from '@deepseek-ai/dsh-tool-registry-native'
@@ -16,7 +17,7 @@ import * as filesystem from '@deepseek-ai/dsh-skill-filesystem'
 import * as skill from '@deepseek-ai/dsh-tool-skill'
 import Fs from '@deepseek-ai/dsh-fs-local'
 import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
-import { modelOptionsSchema, type ModelConfig } from '../config.js'
+import { modelOptionsSchemaForMode, type Mode, type ModelConfig } from '../config.js'
 import { MysqlPersistence, readLog, type History } from './mysql-persistence.js'
 import { registerTools, type ToolDeps } from '../tools/index.js'
 
@@ -30,12 +31,15 @@ export interface HostDeps {
   register?(ctx: Context, isLive: (agent: Agent) => boolean, agent: Agent): void | Promise<void>
   tools?: ToolDeps
   modelConfig?: ModelConfig
+  mode?: Mode
   // Only trusted composition can replace the official provider (offline tests).
   adapter?: LlmAdapter
 }
 
 export async function createDshHost(deps: HostDeps) {
-  const config = modelOptionsSchema.safeParse(deps.modelConfig === undefined ? {} : deps.modelConfig)
+  const config = modelOptionsSchemaForMode(deps.mode ?? 'production').safeParse(
+    deps.modelConfig === undefined ? {} : deps.modelConfig,
+  )
   if (!config.success) throw Error('MODEL_DENIED')
   const { provider, model, baseURL, apiKeyEnv } = config.data
   const agentOptions = { provider, model }
@@ -67,7 +71,18 @@ export async function createDshHost(deps: HostDeps) {
     await ctx.plugin(Agents)
     await ctx.plugin(Llm)
     if (deps.adapter) ctx.llm.registerAdapter([agentOptions.provider], deps.adapter)
-    else {
+    else if (provider === 'openai-compatible') {
+      await ctx.plugin(piAi, {
+        providers: {
+          'openai-compatible': {
+            api: 'openai-completions',
+            baseURL,
+            apiKeyEnv,
+            models: [{ id: model }],
+          },
+        },
+      })
+    } else {
       await ctx.plugin(Auth)
       await ctx.plugin(official, { baseURL, apiKeyEnv })
     }

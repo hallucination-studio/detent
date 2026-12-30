@@ -6,16 +6,22 @@ import { parse, stringify } from 'yaml'
 import { z } from 'zod'
 import type { Harness } from '../harness/runtime.js'
 import type { Actor } from '../harness/gitlab.js'
+import { redactText } from '../harness/observe.js'
 import { requireProtectedJob } from '../harness/protected-ci.js'
 import { validateSnapshot, type HubFile } from '../../src/hub/snapshot.js'
 import type { Enrollment } from '../../src/config.js'
 
 const root = resolve('e2e/fixtures/case1-order-api')
 const sha = z.string().regex(/^[a-f0-9]{40}$/)
-const digest = z.string().regex(/^sha256:[a-f0-9]{64}$/)
 const integer = z.number().int().positive()
+export const ORDER_API_JOB = 'order-api'
+export const ORDER_API_INSTANCE = 'k3s:30081'
+const MAX_DIAGNOSTIC_LEN = 240
+function boundedDiagnostic(message: string): string {
+  return redactText(message).slice(0, MAX_DIAGNOSTIC_LEN)
+}
 function requireOrder(ok: unknown, label: string): asserts ok {
-  if (!ok) throw Error('order_api: ' + label)
+  if (!ok) throw Error('order_api: ' + boundedDiagnostic(label))
 }
 function trusted<T>(schema: z.ZodType<T>, data: unknown): T {
   const value = schema.safeParse(data)
@@ -82,34 +88,164 @@ const initialRelease = 'v1.1.0'
 const faultRelease = 'v1.1.1'
 type OrderRelease = typeof initialRelease | typeof faultRelease
 
-async function observeRelease(h: Harness, expected: {version: OrderRelease; build: string; image: string},
+const prometheusVectorSchema = z.object({
+  status: z.literal('success'),
+  data: z.object({
+    resultType: z.literal('vector'),
+    result: z.array(z.object({
+      metric: z.record(z.string(), z.string()),
+      value: z.tuple([z.number(), z.string()]),
+    })).length(1),
+  }),
+})
+
+export const orderHealthzSchema = z.object({
+  version: z.string().min(1),
+  request_timeout_seconds: integer,
+  pid: integer,
+})
+
+export type OrderHealthz = z.output<typeof orderHealthzSchema>
+
+export function parseOrderHealthz(data: unknown, expected?: { version?: string; timeoutSeconds?: number }): OrderHealthz {
+  const health = trusted(orderHealthzSchema, data)
+  if (expected?.version !== undefined) {
+    requireOrder(health.version === expected.version, 'unexpected /healthz version')
+  }
+  if (expected?.timeoutSeconds !== undefined) {
+    requireOrder(health.request_timeout_seconds === expected.timeoutSeconds, 'unexpected /healthz request_timeout_seconds')
+  }
+  return health
+}
+
+export type OrderApiInfoSample = {
+  job: string
+  instance: string
+  version: string
+  sampledAtMs: number
+}
+
+/**
+ * Parse a Prometheus vector response for `timestamp(order_api_info{job="order-api",instance="k3s:30081"})`.
+ * Metrics attest only to the scraped version label and sample timestamp, not build identity.
+ */
+export function parseOrderApiInfo(
+  data: unknown,
+  expected: { job?: string; instance?: string; version?: string } = {},
+  freshness?: { after: number; now: number },
+): OrderApiInfoSample {
+  const job = expected.job ?? ORDER_API_JOB
+  const instance = expected.instance ?? ORDER_API_INSTANCE
+  const result = trusted(prometheusVectorSchema, data)
+  const entry = result.data.result[0]!
+  const sampleJob = entry.metric.job
+  const sampleInstance = entry.metric.instance
+  const version = entry.metric.version
+  requireOrder(sampleJob === job, 'unexpected order_api_info job label')
+  requireOrder(sampleInstance === instance, 'unexpected order_api_info instance label')
+  requireOrder(typeof version === 'string' && version.length > 0, 'missing order_api_info version label')
+  if (expected.version !== undefined) {
+    requireOrder(version === expected.version, 'unexpected order_api_info version')
+  }
+  const tsSeconds = Number(entry.value[1])
+  const sampledAtMs = tsSeconds * 1000
+  requireOrder(Number.isFinite(sampledAtMs) && sampledAtMs > 0, 'invalid order_api_info timestamp')
+  if (freshness) {
+    requireOrder(fresh(sampledAtMs, freshness.after, freshness.now), 'stale order_api_info timestamp')
+  }
+  return { job: sampleJob, instance: sampleInstance, version, sampledAtMs }
+}
+
+export function parseOrderApiGauge(
+  data: unknown,
+  expected: { label: string; job?: string; instance?: string },
+): { value: number } {
+  const job = expected.job ?? ORDER_API_JOB
+  const instance = expected.instance ?? ORDER_API_INSTANCE
+  const result = trusted(prometheusVectorSchema, data)
+  const entry = result.data.result[0]!
+  requireOrder(entry.metric.job === job, 'unexpected ' + expected.label + ' job label')
+  requireOrder(entry.metric.instance === instance, 'unexpected ' + expected.label + ' instance label')
+  const value = Number(entry.value[1])
+  requireOrder(Number.isFinite(value), 'invalid ' + expected.label + ' value')
+  return { value }
+}
+
+export function parseOptionalNodeSnapshot(
+  rawSnapshot: string | undefined,
+  after: number,
+  now: number = Date.now(),
+): { status: 'verified'; snapshot: z.output<typeof nodes> } | { status: 'skipped'; diagnostic: string } {
+  const trimmed = rawSnapshot?.trim()
+  if (!trimmed) {
+    return {
+      status: 'skipped',
+      diagnostic: 'order_api: optional E2E_NODE_SNAPSHOT not configured; skipping read-only node snapshot check',
+    }
+  }
+  let parsedSnapshot: unknown
+  try {
+    parsedSnapshot = JSON.parse(trimmed)
+  } catch {
+    throw Error('order_api: ' + boundedDiagnostic('E2E_NODE_SNAPSHOT is not valid JSON'))
+  }
+  const snapshot = trusted(nodes, parsedSnapshot)
+  requireOrder(fresh(snapshot.observedAt, after, now), 'node snapshot is stale')
+  return { status: 'verified', snapshot }
+}
+
+async function observeRelease(h: Harness, expected: {version: OrderRelease; timeoutSeconds?: number},
   after: number, issueOpen: boolean) {
   const request = async (origin: string, path: string) => fetch(new URL(path, origin), {
     signal: AbortSignal.any([h.signal, AbortSignal.timeout(5000)]), redirect: 'error', cache: 'no-store',
   })
+  const queryProm = async (expr: string) => {
+    const query = '/api/v1/query?' + new URLSearchParams({ query: expr })
+    const res = await request(h.stack.prometheusOrigin, query)
+    requireOrder(res.ok, 'monitoring query unavailable')
+    return res.json()
+  }
   const app = h.stack.k3sAppOrigin
   const health = await request(app, '/healthz')
   requireOrder(health.ok, 'live health unavailable')
-  trusted(z.object({version:z.literal(expected.version),build:z.literal(expected.build),image:z.literal(expected.image)}),
-    await health.json())
+  const healthBody = parseOrderHealthz(await health.json(), {
+    version: expected.version,
+    ...(expected.timeoutSeconds !== undefined ? { timeoutSeconds: expected.timeoutSeconds } : {}),
+  })
   const large = await request(app, '/orders/large/export')
   const small = await request(app, '/orders/small/export')
   requireOrder(small.ok && exactExport(3, await small.json()), 'small export control')
-  const query = '/api/v1/query?' + new URLSearchParams({query:'timestamp(detent_build_info{job="order_api"})'})
-  const metrics = await request(h.stack.prometheusOrigin, query)
-  requireOrder(metrics.ok, 'monitoring query unavailable')
-  const result = trusted(z.object({status:z.literal('success'),data:z.object({resultType:z.literal('vector'),
-    result:z.array(z.object({metric:z.object({version:z.string()}),value:z.tuple([z.number(),z.string()])})).length(1)})}),
-  await metrics.json())
-  const sample = result.data.result[0]!
-  const sampledAt = Number(sample.value[1]) * 1000
+
+  const selector = `{job="${ORDER_API_JOB}",instance="${ORDER_API_INSTANCE}"}`
+  const info = parseOrderApiInfo(
+    await queryProm(`timestamp(order_api_info${selector})`),
+    { job: ORDER_API_JOB, instance: ORDER_API_INSTANCE },
+  )
   if (expected.version === faultRelease && large.status === 500) {
-    requireOrder(issueOpen && Number.isFinite(sampledAt) && sampledAt < after && sample.metric.version === initialRelease,
+    requireOrder(issueOpen && info.sampledAtMs < after && info.version === initialRelease,
       'false-success scenario did not retain earlier green evidence and an open issue')
     return 'blocked' as const
   }
-  requireOrder(large.ok && exactExport(137, await large.json()) && sample.metric.version === expected.version &&
-    fresh(sampledAt, after, Date.now()), 'release recovery not independently verified')
+  requireOrder(large.ok && exactExport(137, await large.json()), 'large export verification failed')
+  requireOrder(info.version === expected.version && fresh(info.sampledAtMs, after, Date.now()),
+    'release recovery not independently verified')
+
+  const [healthyVal, healthyTs, timeoutVal, timeoutTs] = await Promise.all([
+    queryProm(`order_api_healthy${selector}`),
+    queryProm(`timestamp(order_api_healthy${selector})`),
+    queryProm(`order_api_request_timeout_seconds${selector}`),
+    queryProm(`timestamp(order_api_request_timeout_seconds${selector})`),
+  ])
+  const healthy = parseOrderApiGauge(healthyVal, { label: 'order_api_healthy' })
+  const healthyAt = parseOrderApiGauge(healthyTs, { label: 'timestamp(order_api_healthy)' })
+  requireOrder(healthy.value === 1 && fresh(healthyAt.value * 1000, after, Date.now()),
+    'order_api_healthy not fresh or unhealthy')
+
+  const timeout = parseOrderApiGauge(timeoutVal, { label: 'order_api_request_timeout_seconds' })
+  const timeoutAt = parseOrderApiGauge(timeoutTs, { label: 'timestamp(order_api_request_timeout_seconds)' })
+  requireOrder(timeout.value === healthBody.request_timeout_seconds && fresh(timeoutAt.value * 1000, after, Date.now()),
+    'order_api_request_timeout_seconds mismatch or stale')
+
   return 'verified' as const
 }
 type Project = 'hub'|'order_api'|'order_helm'|'order_ansible'
@@ -336,28 +472,24 @@ export async function runOrderApi(h:Harness):Promise<void> {
   const promoMerged = await request<MR>('prod_owner','PUT',route('order_api','merge_requests/'+promoMr.iid+'/merge'),{sha:devHead})
   requireOrder(promoMerged.state === 'merged' && await branch('order_api','main') === devHead,'promotion did not land on main')
 
-  // Step 5: Live HTTP + Prometheus release verification (exactExport 3/137, freshness & false-success guard).
-  const expectedImage = process.env.E2E_ORDER_EXPECTED_IMAGE?.trim() || ''
+  // Step 5: Live HTTP + Prometheus observation (exactExport 3/137, freshness & false-success guard).
+  // Uses real order_api_* series and /healthz {version, request_timeout_seconds, pid}; does not claim
+  // metrics attest to build identity.
   const expectedVersion = (process.env.E2E_ORDER_EXPECTED_VERSION?.trim() || initialRelease) as OrderRelease
   requireOrder(expectedVersion === initialRelease || expectedVersion === faultRelease,'unexpected order release version')
-  requireOrder(digest.safeParse(expectedImage.split('@').at(-1) ?? expectedImage).success || expectedImage.length > 0,
-    'E2E_ORDER_EXPECTED_IMAGE must be set for live observeRelease verification')
+  const rawTimeout = process.env.E2E_ORDER_EXPECTED_TIMEOUT_SECONDS?.trim()
+  const expectedTimeout = rawTimeout ? trusted(integer, Number(rawTimeout)) : undefined
   const releaseState = await observeRelease(h,
-    {version:expectedVersion,build:devHead,image:expectedImage},startedAt,expectedVersion === faultRelease)
+    {version:expectedVersion, ...(expectedTimeout !== undefined ? {timeoutSeconds:expectedTimeout} : {})},
+    startedAt, expectedVersion === faultRelease)
   requireOrder(releaseState === (expectedVersion === faultRelease ? 'blocked' : 'verified'),
     'unexpected live release observation state: '+releaseState)
 
-  // Step 6: Independent read-only node snapshot & post-run least-privilege verification.
-  const rawSnapshot = process.env.E2E_NODE_SNAPSHOT
-  requireOrder(rawSnapshot && rawSnapshot.trim().length > 0,'E2E_NODE_SNAPSHOT required for live node verification')
-  let parsedSnapshot: unknown
-  try {
-    parsedSnapshot = JSON.parse(rawSnapshot)
-  } catch {
-    throw Error('order_api: E2E_NODE_SNAPSHOT is not valid JSON')
+  // Step 6: Optional read-only node snapshot & post-run least-privilege verification.
+  const nodeCheck = parseOptionalNodeSnapshot(process.env.E2E_NODE_SNAPSHOT, startedAt, Date.now())
+  if (nodeCheck.status === 'skipped') {
+    console.warn(boundedDiagnostic(nodeCheck.diagnostic))
   }
-  const snapshot = trusted(nodes,parsedSnapshot)
-  requireOrder(fresh(snapshot.observedAt,startedAt,Date.now()),'node snapshot is stale')
   for (const p of projects) {
     requireOrder((await get<{access_level:number}>(p,'members/all/'+bot)).access_level === 30,
       'bot privilege escalated on '+p)

@@ -43,10 +43,11 @@ export function validateQuery(sql: string) {
 
 export function resolveSqlSsl(opts: {
   host: string; port: number; ca?: string; requireTls?: boolean;
-}): { minVersion: 'TLSv1.2'; ca?: string; rejectUnauthorized: boolean; verifyIdentity: boolean } | undefined {
+}): { minVersion: 'TLSv1.2'; ca?: string; rejectUnauthorized: boolean; verifyIdentity: boolean } {
   if (opts.ca) return { minVersion: 'TLSv1.2', ca: opts.ca, rejectUnauthorized: true, verifyIdentity: true };
   if (opts.requireTls === true) return { minVersion: 'TLSv1.2', rejectUnauthorized: true, verifyIdentity: true };
-  return undefined;
+  // Default to CA-less TLS so MySQL 8 caching_sha2_password works without mounting ca.pem.
+  return { minVersion: 'TLSv1.2', rejectUnauthorized: false, verifyIdentity: false };
 }
 
 const sqlValidationErrors = new Set(['SCHEMA_DENIED', 'MULTIPLE_STATEMENTS', 'SQL_READ_ONLY', 'INVALID_SQL',

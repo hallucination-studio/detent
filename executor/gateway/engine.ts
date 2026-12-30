@@ -209,7 +209,8 @@ export class RatchetGateway implements GatewayService {
 
   // Fallback: project/env owners -> defaultRootOwners -> [] (channel-verified human members, never anonymous).
   private approvers(hub: HubSnapshot | undefined, r: GatewayActionRequest, c: Target) {
-    const rootOnly = r.carrier === 'git' && r.action === 'merge_mr' && isHubRepo(this.options.hubRepoIds, r.repo);
+    const rootOnly = r.carrier === 'git' && 'repo' in r && r.repo !== undefined &&
+      isHubRepo(this.options.hubRepoIds, r.repo);
     const projects = hub?.governance.projects;
     const project = !rootOnly && projects && Object.hasOwn(projects, c.project) ? projects[c.project] : undefined;
     const env = project && c.environment && Object.hasOwn(project.environments, c.environment)

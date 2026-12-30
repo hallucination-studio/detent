@@ -909,7 +909,7 @@ it('rejects removed authorizeAutoReview RPC calls', async ctx => {
   expect(await res.json()).toEqual({ ok: false, code: 'UNKNOWN_METHOD' });
 });
 
-it('runs any SSH or CLI command on access=read, gates access=write without DENY, and defaults SQL SSL off', () => {
+it('runs any SSH or CLI command on access=read, gates access=write without DENY, and defaults SQL SSL to CA-less TLS', () => {
   for (const cmd of ['uptime', 'systemctl status kafka && ps aux | grep kafka | head', 'kafka-consumer-groups.sh --describe --all-groups'])
     expect(classify(ssh(cmd)).tier).toBe('AUTO');
   expect(classify(cli('get', 'pods', '--output=json')).tier).toBe('AUTO');
@@ -917,9 +917,17 @@ it('runs any SSH or CLI command on access=read, gates access=write without DENY,
     auth: { kind: 'static-key', privateKeyEnv: 'SSH_KEY', usernameEnv: 'DB_USER' } }] }, env).get('ssh')!;
   expect(classifyRequest({ service: writeSsh, owner, request: ssh('systemctl restart kafka') }).tier).toBe('GATED');
   expect(classifyRequest({ service: writeSsh, owner, request: ssh('uptime', { readOnly: true }) }).tier).toBe('GATED');
-  expect(resolveSqlSsl({ host: 'db', port: 3306 })).toBeUndefined();
+  expect(resolveSqlSsl({ host: 'db', port: 3306 })).toEqual({ minVersion: 'TLSv1.2', rejectUnauthorized: false, verifyIdentity: false });
   expect(resolveSqlSsl({ host: 'db', port: 3306, ca: 'cert' })).toEqual({ minVersion: 'TLSv1.2', ca: 'cert', rejectUnauthorized: true, verifyIdentity: true });
   expect(resolveSqlSsl({ host: 'db', port: 3306, requireTls: true })).toEqual({ minVersion: 'TLSv1.2', rejectUnauthorized: true, verifyIdentity: true });
+});
+
+it('requires rootOwners for all hub repo git mutations even when environment is prod', async ctx => {
+  const { gateway } = setup(ctx, { hubRepoIds: [7], defaultRootOwners: ['root'],
+    currentHub: () => ({ ...snapshot(), rootOwners: ['root'] }) });
+  const branch = await propose(gateway, { project: 'app', environment: 'prod' },
+    { carrier: 'git', serviceId: 'git', repo: 7, action: 'create_branch', branch: 'detent/skill', ref: 'main' });
+  expect(branch.eligibleApprovers).toEqual(['root']);
 });
 
 it('preserves exitCode and redacted output on AUTO and GATED SSH/CLI without unknown deadlock', async ctx => {

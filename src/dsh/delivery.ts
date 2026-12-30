@@ -5,9 +5,11 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { envelopeSchema, shaSchema, type Envelope, type Outcome, type SafeJSON, type ThreadKey, type WakeDecision } from '../contracts/domain.js'
 import type { ClaimedBatch, Store } from '../db/index.js'
 import { inboxProjection } from '../db/delivery.js'
-import { createDshHost, type DshHost, type HostDeps, type ModelConfig } from './compose.js'
+import type { ModelConfig } from '../config.js'
+import { createDshHost, type DshHost, type HostDeps } from './compose.js'
 import { bindHistory } from './mysql-persistence.js'
 import { restoreMessage, wakeMessage } from './sources.js'
+import type { ToolDeps } from '../tools/index.js'
 
 type Repositories = Pick<Store,'claim'|'renew'|'assertLease'|'release'|'history'|'saveMessage'|
   'saveRecovery'|'lookupWake'|'markDelivered'|'settle'> & Partial<Pick<Store,'leaseSeconds'>>
@@ -17,6 +19,7 @@ export interface DispatcherDeps {
   skillRoots(project:string, revision:string): Promise<readonly string[]>
   modelConfig?: ModelConfig
   openHost?(batch:ClaimedBatch, deps:HostDeps): Promise<DshHost>
+  hostTools?(batch:ClaimedBatch, signal:AbortSignal): { allow:readonly string[]; tools?:ToolDeps }
   decide?(envelope:Envelope): Promise<WakeDecision>
   concurrency?: number
   pollMs?: number
@@ -80,10 +83,6 @@ function receipt(events:readonly SessionEvent[], message:UserMessage) {
   return {outcome,pending:inbox.pending()}
 }
 
-function serialized(message:UserMessage):SafeJSON {
-  return message as unknown as SafeJSON
-}
-
 async function dispatch(deps:DispatcherDeps,b:ClaimedBatch,signal:AbortSignal,check:()=>Promise<void>,
                         attach:(host:DshHost)=>void):Promise<Outcome> {
   const db=deps.repositories
@@ -98,17 +97,18 @@ async function dispatch(deps:DispatcherDeps,b:ClaimedBatch,signal:AbortSignal,ch
     } else if (b.activeRevision!==undefined && b.activeRevision!==b.policyRevision) return 'needs_review'
   }
   await check()
-  const saved=b.message ?? await db.saveMessage(b,serialized(wakeMessage(b,evidence)))
+  const saved=b.message ?? await db.saveMessage(b,wakeMessage(b,evidence) as unknown as SafeJSON)
   const original=restoreMessage(b,saved)
   const recovery=b.recovery.map(entry=>restoreMessage(b,entry,true))
   const latest=recovery.at(-1)
   const skillRoots=await deps.skillRoots(b.project,b.revision)
   await check()
+  const scopedTools=deps.hostTools?.(b,signal)
   const hostDeps:HostDeps={
     signal,skillRoots,modelConfig:deps.modelConfig,
     history:bindHistory(db.history.scoped(b.lease,b.project,b.id),b.lease.sessionId),
-    // A trusted host factory can install its own scoped registration and allowlist.
-    allow:[], register() {},
+    allow:scopedTools?.allow ?? [],
+    ...(scopedTools?.tools ? {tools:scopedTools.tools} : {}),
   }
   const host=await (deps.openHost ? deps.openHost(b,hostDeps) : createDshHost(hostDeps))
   attach(host)
@@ -130,7 +130,7 @@ async function dispatch(deps:DispatcherDeps,b:ClaimedBatch,signal:AbortSignal,ch
     if (lastState!=='missing') {
       if (recovery.length>=5) return 'needs_review'
       signal.throwIfAborted()
-      const entry=await db.saveRecovery(b,serialized(wakeMessage(b,null,true)))
+      const entry=await db.saveRecovery(b,wakeMessage(b,null,true) as unknown as SafeJSON)
       target=restoreMessage(b,entry,true)
     }
     await check()

@@ -60,8 +60,3 @@ export type WakeBatch = {
 }
 export type Outcome = 'done'|'blocked'|'retryable'|'needs_review'
 export type ReplyBinding = {route: ThreadKey; discussionId?:string}
-export type VerifiedGrant = {actorId:string; batchId:string; action:string; target:string; route:ThreadKey}
-export type ToolScope = {
-  route:ThreadKey; project:ProjectKey; lease:Lease; batchId:string; revision:string
-  classification:string; capabilities:readonly string[]; reply?:ReplyBinding; grant?:VerifiedGrant
-}

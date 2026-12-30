@@ -82,6 +82,7 @@ function safeEvent(event: SessionEvent): SessionEvent {
       if (record.type !== 'chunk' || record.chunk.type !== 'finish' || record.chunk.reason.kind !== 'error') return record
       return {...record,chunk:{type:'finish' as const,reason:{kind:'error' as const,failure}}}
     })
+    // Keep narrowed union branches so TS preserves each event's exact data shape.
     if (event.type === 'assistant/attempt') return {...event,data:{...event.data,stream}}
     return {...event,data:{...event.data,stream}}
   }

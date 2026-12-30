@@ -10,6 +10,8 @@ import { createAdmission, httpServer, routePending, serve, startService } from '
 import { runCli } from '../../src/ingress/cli.js'
 import type { Envelope } from '../../src/contracts/domain.js'
 import type { Store } from '../../src/db/index.js'
+import { GitLabClient } from '../../src/tools/index.js'
+import type { AtomicPublisher, WorkBranch } from '../../src/tools/gitlab.js'
 
 const binding={installationId:'lab',instance:'https://git.example.invalid',project:'demo',
   projectId:'17',botId:'3',hubProjectId:'1',protectedRef:'main',humans:['9'],retryHeader:'idempotency-key'}
@@ -186,6 +188,114 @@ it('wires scoped GitLab tools, runner, and mutations into the default startServi
     expect(capturedHostDeps?.tools?.runner?.({instance:binding.instance,project:'demo',projectId:'17'})).toBeDefined()
     const scope=await capturedHostDeps?.tools?.resolveScope({session:{id:sessionId}} as never)
     expect(scope).toMatchObject({project:'demo',classification:'ordinary',capabilities:['read_repo','run_checks','reply'],reply:{kind:'mr',iid:'7'}})
+    expect(scope?.grants).toEqual([
+      {batchId:claimed.id,action:'read_repo',target:{instance:binding.instance,project:'demo',projectId:'17'},resource:sha},
+      {batchId:claimed.id,action:'run_checks',target:{instance:binding.instance,project:'demo',projectId:'17'},resource:sha},
+      {batchId:claimed.id,action:'reply',target:{instance:binding.instance,project:'demo',projectId:'17'},resource:'7'},
+    ])
     expect(await capturedHostDeps?.tools?.resolveScope({session:{id:randomUUID()}} as never)).toBeNull()
+  } finally {await rm(root,{recursive:true,force:true})}
+})
+
+it('wires deferred ensureWorkBranch/atomicPublisher, omits unconfigured grants, and gates restricted audit',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'detent-mutations-'))
+  try {
+    const hooks=join(root,'hooks.json'), tokens=join(root,'gitlab.json'), secret=randomUUID(), token=randomUUID()
+    const sha='b'.repeat(40), sessionId=randomUUID()
+    const wired={...binding,capabilities:['read_repo','publish_patch','upsert_mr','reply','settlement_audit','prometheus_probe','run_recipe'],
+      recipes:['check-deploy'],targets:['order-api']}
+    await writeFile(hooks,JSON.stringify({lab:[secret]}),{mode:0o600})
+    await writeFile(tokens,JSON.stringify({lab:token}),{mode:0o600})
+    const cfg=loadConfig({...env,DETENT_HOOK_SECRETS_FILE:hooks,DETENT_GITLAB_TOKEN_FILE:tokens,
+      DETENT_ENROLLMENTS:JSON.stringify([wired])})
+    cfg.port=0
+    const makeStore=(classification:'private'|'restricted',revision:string)=>{
+      const stop=new AbortController()
+      const claimed={id:randomUUID(),lease:{routeId:1n,sessionId,bootId:'boot',epoch:1n},
+        route:{instance:binding.instance,projectId:binding.projectId,kind:'issue' as const,threadId:'9'},
+        project:'demo',revision,policyRevision:revision,activeRevision:null,origin:'dev-cli' as const,
+        eventIds:[1n],attempts:1,delivered:false,recovery:[],classification,replyBinding:null,
+        envelopes:[{key:'e',installationId:'lab',instance:binding.instance,projectId:binding.projectId,project:'demo',
+          receivedAt:'2026-01-01T00:00:00Z',event:'dev' as const,origin:'dev-cli' as const,
+          thread:{instance:binding.instance,projectId:binding.projectId,kind:'issue' as const,threadId:'9'},
+          providerObject:{kind:'dev',id:sha},evidence:{sha}}]}
+      const store={migrate:async()=>{},close:async()=>{},pending:async()=>[],defer:vi.fn(),routeEvent:vi.fn(),
+        hub:{active:async()=>({generation:0n,revision:null,blocked:false}),cas:async()=>true},
+        claim:vi.fn<Store['claim']>().mockImplementationOnce(async bootId=>({...claimed,lease:{...claimed.lease,bootId}})).mockResolvedValue(null),
+        assertLease:vi.fn(async()=>{}),renew:vi.fn(async()=>{}),release:vi.fn(async()=>{}),
+        history:{scoped:vi.fn()},saveMessage:vi.fn(async(_,m)=>m),saveRecovery:vi.fn(async(_,m)=>m),
+        lookupWake:vi.fn(async()=>'missing' as const),markDelivered:vi.fn(async()=>{}),
+        beginMutation:vi.fn(async()=>{}),confirmMutation:vi.fn(async()=>{}),
+        settle:vi.fn(async()=>{stop.abort();return 'retryable' as const})} as unknown as Store
+      return {store,stop,claimed}
+    }
+    const fetcher:typeof fetch=async input=>{
+      const url=new URL(String(input))
+      return Response.json(url.pathname.includes('/branches/')?{protected:true,commit:{id:sha}}:[])
+    }
+
+    // 1. Without ensureWorkBranch / atomicPublisher / audit / inventory / recipes, those grants are omitted.
+    const ordinary=makeStore('private',sha)
+    let captured: Parameters<NonNullable<Parameters<typeof startService>[2]>['openHost'] & ((...args:any[])=>any)>[1] | undefined
+    await startService(cfg,ordinary.stop.signal,{connect:async()=>ordinary.store,fetch:fetcher,openHost:async(_b,h)=>{
+      captured=h
+      return {admit(){},followup(){},flush:async()=>{},idle:async()=>{},log:async()=>[],close:async()=>{}}
+    }})
+    expect(captured?.allow).toEqual(['read_repo','reply'])
+    expect(await captured?.tools?.mutations?.approvedStatus?.({} as never)).toBe('unknown')
+
+    // 2. With ensureWorkBranch / atomicPublisher on GitLabClient prototype, branch/publisher are deferred and wired.
+    const ensureWorkBranch=vi.fn(async(_call:unknown,policy:WorkBranch)=>({...policy,expected:sha}))
+    const fakePublisher:AtomicPublisher={atomicExpectedHead:true,commit:vi.fn()}
+    const atomicPublisher=vi.fn(()=>fakePublisher)
+    const proto=GitLabClient.prototype as unknown as {
+      ensureWorkBranch?:typeof ensureWorkBranch
+      atomicPublisher?:typeof atomicPublisher
+    }
+    proto.ensureWorkBranch=ensureWorkBranch
+    proto.atomicPublisher=atomicPublisher
+    try {
+      const withMut=makeStore('private',sha)
+      await startService(cfg,withMut.stop.signal,{connect:async()=>withMut.store,fetch:fetcher,
+        inventory:()=>({binding:{instance:binding.instance,project:'demo',projectId:'17'},origin:binding.instance,
+          targets:new Map([['order-api',{instance:'k3s:30081',job:'order-api',revision:'v1',minReplicas:1,maxAgeSeconds:60,afterMs:0}]]),
+          mode:'dev'}),
+        openHost:async(_b,h)=>{
+          captured=h
+          return {admit(){},followup(){},flush:async()=>{},idle:async()=>{},log:async()=>[],close:async()=>{}}
+        }})
+      expect(captured?.allow).toEqual(['read_repo','publish_patch','upsert_mr','reply','prometheus_probe'])
+      // No eager branch creation at admission!
+      expect(ensureWorkBranch).not.toHaveBeenCalled()
+      expect(atomicPublisher).not.toHaveBeenCalled()
+      const branchPolicy=await captured?.tools?.mutations?.branch?.({guard:async()=>{},signal:new AbortController().signal} as never)
+      expect(ensureWorkBranch).toHaveBeenCalledTimes(1)
+      expect(ensureWorkBranch.mock.calls[0]?.[1]).toEqual({
+        name:'detent/issue-9',ownerId:'3',expected:sha,target:'main',targetSha:sha,
+      })
+      expect(branchPolicy?.name).toBe('detent/issue-9')
+      expect(captured?.tools?.mutations?.publisher?.({instance:binding.instance,project:'demo',projectId:'17'})).toBe(fakePublisher)
+      expect(atomicPublisher).toHaveBeenCalledTimes(1)
+    } finally {
+      delete proto.ensureWorkBranch
+      delete proto.atomicPublisher
+    }
+
+    // 3. Restricted classification grants settlement_audit ONLY when audit source has incidents, with concrete incident resources.
+    const restricted=makeStore('restricted',sha)
+    await startService(cfg,restricted.stop.signal,{connect:async()=>restricted.store,fetch:fetcher,
+      audit:()=>({binding:{instance:binding.instance,project:'demo',projectId:'17'},
+        incidents:new Map([['inc-42',{synthetic:true}]]),execute:async()=>[[],[]]}),
+      openHost:async(_b,h)=>{
+        captured=h
+        return {admit(){},followup(){},flush:async()=>{},idle:async()=>{},log:async()=>[],close:async()=>{}}
+      }})
+    expect(captured?.allow).toEqual(['read_repo','reply','settlement_audit'])
+    const restrictedScope=await captured?.tools?.resolveScope({session:{id:sessionId}} as never)
+    expect(restrictedScope?.classification).toBe('restricted')
+    expect(restrictedScope?.grants.filter((g:{action:string})=>g.action==='settlement_audit')).toEqual([
+      {batchId:restricted.claimed.id,action:'settlement_audit',target:{instance:binding.instance,project:'demo',projectId:'17'},resource:'inc-42'},
+    ])
+    expect(await captured?.tools?.mutations?.approvedStatus?.({} as never)).toBe('unknown')
   } finally {await rm(root,{recursive:true,force:true})}
 })

@@ -246,6 +246,7 @@ async function authenticate(s: Service<'http'>, recipe: AuthRecipe, values: Reco
 }
 
 export interface WriteGuards {
+  rejectRedirects?: boolean;
   effectId?: string;
   fencingEpoch?: number;
   etag?: string;
@@ -295,6 +296,7 @@ async function exchange(s: Service<'http'>, req: HttpRequest, guards: WriteGuard
       invalidateOAuth2TokenFor(recipe, values!, tls, headers.get('authorization')?.slice(7) ?? '');
     if (status >= 300 && status < 400 && status !== 304) {
       await response.body?.cancel();
+      if (guards.rejectRedirects) return { status, data: null };
       const location = response.headers.get('location');
       if (!read || s.allowRedirects === false || hop >= 3 || ![301, 302, 303, 307, 308].includes(status) ||
           !location || /[\\\x00-\x1f\x7f]/.test(location)) throw Error('REDIRECT_DENIED');
@@ -313,6 +315,10 @@ async function exchange(s: Service<'http'>, req: HttpRequest, guards: WriteGuard
       url = next;
       continue;
     }
+    if (req.method !== 'HEAD' && req.responseMode === 'json' && (status === 204 || status === 205)) {
+      await response.body?.cancel();
+      throw Error('INVALID_RESPONSE');
+    }
     if (req.method === 'HEAD' || status < 200 || status === 204 || status === 205 || status === 304) {
       await response.body?.cancel();
       return { status, headers: response.headers, data: null };
@@ -330,7 +336,7 @@ async function exchange(s: Service<'http'>, req: HttpRequest, guards: WriteGuard
     if (req.responseMode === 'tail') return { status, headers: response.headers, ...await readTail(response, limit, s.allSecrets) };
     const raw = (await responseBytes(response, limit)).toString('utf8');
     let data: unknown = raw || null;
-    if (raw && req.responseMode !== 'text') {
+    if ((raw || req.responseMode === 'json') && req.responseMode !== 'text') {
       try { data = parseSafeJson(raw, s); }
       catch (error) {
         if (req.responseMode === 'json' || !(error instanceof SyntaxError)) throw Error('INVALID_RESPONSE');

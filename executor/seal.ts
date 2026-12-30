@@ -6,14 +6,9 @@ import { join } from 'node:path';
 import type { ArtifactRef, ArtifactStore } from './artifact-store.ts';
 import type { ApprovalVote } from './contracts.ts';
 import { equal } from './server.ts';
+import { canonical } from './canonical.ts';
 
-export function canonical(data: unknown): string {
-  return JSON.stringify(data, (_, value) => {
-    if (typeof value === 'number' && !Number.isFinite(value)) throw Error('INVALID_NUMBER');
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
-    return Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]]));
-  });
-}
+export { canonical };
 export const digest = (data: unknown) => createHash('sha256').update(canonical(data)).digest('hex');
 export const code = () => 'D-' + randomBytes(4).toString('hex').toUpperCase();
 

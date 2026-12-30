@@ -1,13 +1,13 @@
 import { createHmac } from 'node:crypto';
 import type { EffectClearinghouse, Receipt } from '../../clearinghouse/src/index.ts';
 import {
-  ancestorScopes, gatewayActionRequestSchema, gatewayCallMetaSchema, maxClassification, partitionSchema, visible,
+  ancestorScopes, gatewayActionRequestSchema, gatewayCallMetaSchema, gatewayIssues, maxClassification, partitionSchema, visible,
   type ActionProposal, type ApprovalLocation, type ApprovalThread, type ApprovalVote, type Authority,
   type Classification, type ExecutionReceipt, type GatewayActionRequest, type GatewayCallMeta, type GatewayDispatchResult,
-  type GatewayService, type HubSnapshot, type Partition, type PrecheckSpec, type ReconcileSpec,
+  type GatewayIssue, type GatewayService, type HubSnapshot, type Partition, type PrecheckSpec, type ReconcileSpec,
   type SessionReadMark, type VoteOutcome,
 } from '../contracts.ts';
-import { redactSecretsOnly } from '../connectors/types.ts';
+import { queryString, redactSecretsOnly } from '../connectors/types.ts';
 import { executeCli } from '../exchange/cli.ts';
 import { executeHttpExchange, scrub, type ExchangeResult, type WriteGuards } from '../exchange/http.ts';
 import { EphemeralSecretStore } from '../exchange/secrets.ts';
@@ -41,7 +41,34 @@ export interface GatewayOptions extends CarrierHooks {
   defaultRootOwners?: readonly string[];
 }
 
-const denied = (reason: string): GatewayDispatchResult => ({ tier: 'DENY', outcome: 'denied', reason });
+const denied = (reason: string, ...issues: GatewayIssue[]): GatewayDispatchResult =>
+  ({ tier: 'DENY', outcome: 'denied', reason, ...(issues.length && { issues }) });
+const wrongCarrier = (path: string, expectedCarrier: ResolvedService['kind'], providedCarrier: GatewayActionRequest['carrier']) =>
+  denied('WRONG_SERVICE', { path, code: 'WRONG_SERVICE', expectedCarrier, providedCarrier });
+
+function readbackRequest({ carrier, serviceId, path, query }: PrecheckSpec | ReconcileSpec,
+  responseMode: 'auto' | 'json'): GatewayActionRequest {
+  return carrier === 'git' ? { carrier, serviceId, action: 'api_get', path, query, responseMode }
+    : { carrier, serviceId, method: 'GET', path, query, responseMode };
+}
+
+class ReadbackError extends Error {
+  constructor(readonly field: keyof PrecheckSpec, readonly code: string, readonly status?: number) { super(code); }
+}
+
+function precheckIssue(error: unknown): GatewayIssue {
+  if (error instanceof ReadbackError) return { path: 'meta.precheck.' + error.field, code: error.code,
+    ...(error.status !== undefined && { status: error.status }) };
+  const path = 'meta.precheck.path';
+  switch (error instanceof Error && error.message) {
+    case 'INVALID_RESPONSE': return { path, code: 'NON_JSON' };
+    case 'RESPONSE_LIMIT': return { path, code: 'TRUNCATED' };
+    case 'REDIRECT_DENIED': return { path, code: 'REDIRECT_DENIED' };
+    case 'INVALID_QUERY': return { path: 'meta.precheck.query', code: 'INVALID_QUERY' };
+    case 'INVALID_PATH': case 'PATH_DENIED': return { path, code: 'PATH_DENIED' };
+    default: return { path: 'meta.precheck', code: 'LOOKUP_FAILED' };
+  }
+}
 const success = (status: number) => status >= 200 && status < 300;
 function aliasScope(owner: Partition, service: Extract<ResolvedService, { kind: 'git' }>) {
   if (service.provider === 'gitlab' && visible(service.level, owner.audience))
@@ -295,22 +322,27 @@ export class RatchetGateway implements GatewayService {
     return epoch;
   }
 
-  private async lookup(owner: Partition, spec: PrecheckSpec | ReconcileSpec) {
-    const { carrier, serviceId, path, query } = spec;
-    const res = await this.execute(owner, carrier === 'git' ? { carrier, serviceId, action: 'api_get', path, query }
-      : { carrier, serviceId, method: 'GET', path, query, responseMode: 'auto' });
-    if (!success(res.status) || res.truncated) throw Error('LOOKUP_FAILED');
+  private async lookup(owner: Partition, spec: PrecheckSpec | ReconcileSpec, responseMode: 'auto' | 'json' = 'auto') {
+    const res = await this.execute(owner, readbackRequest(spec, responseMode), { rejectRedirects: true });
+    const { status } = res;
+    if (!success(status)) throw new ReadbackError('path',
+      status >= 300 && status < 400 && status !== 304 ? 'REDIRECT_DENIED' : 'HTTP_STATUS', status);
+    if (res.truncated) throw Error('RESPONSE_LIMIT');
     return res;
   }
 
   private async baseline(owner: Partition, check?: PrecheckSpec) {
     if (!check) return {};
-    const res = await this.lookup(owner, check);
+    const res = await this.lookup(owner, check, 'json');
     const value = check.jsonPointer ? getJsonPointer(res.data, check.jsonPointer) : res.data;
     const etag = res.headers?.get('etag') ?? undefined;
-    if (value === undefined || check.expectedValue !== undefined && !equalValue(value, check.expectedValue) ||
-        check.expectedEtag !== undefined && etag !== check.expectedEtag) throw Error('STALE');
-    if (etag && redactSecretsOnly(etag, this.secretValues()) !== etag) throw Error('INVALID_ETAG');
+    if (value === undefined) throw new ReadbackError('jsonPointer', 'POINTER_MISSING');
+    if (check.expectedValue !== undefined && !equalValue(value, check.expectedValue))
+      throw new ReadbackError('expectedValue', 'VALUE_MISMATCH');
+    if (etag !== undefined && (!/^(?:W\/)?"[!#-~\x80-\xff]*"$/.test(etag) || redactSecretsOnly(etag, this.secretValues()) !== etag))
+      throw new ReadbackError('path', 'INVALID_ETAG');
+    if (check.expectedEtag !== undefined && etag !== check.expectedEtag)
+      throw new ReadbackError('expectedEtag', 'ETAG_MISMATCH');
     const basis = check.expectedEtag !== undefined && check.jsonPointer === undefined && check.expectedValue === undefined
       ? { etag } : { value, etag };
     return { baselineVersion: etag, baselineDigest: digest(basis) };
@@ -364,40 +396,62 @@ export class RatchetGateway implements GatewayService {
       if (!sessionId?.trim()) return denied('INVALID_SESSION');
       assertSafeJsonValue(input);
       assertSafeJsonValue(rawMeta);
-      request = structuredClone(gatewayActionRequestSchema.parse(input));
-      meta = structuredClone(gatewayCallMetaSchema.parse(rawMeta));
+      const action = gatewayActionRequestSchema.safeParse(input);
+      if (!action.success) return denied('INVALID_REQUEST', ...gatewayIssues(action.error, 'request'));
+      const options = gatewayCallMetaSchema.safeParse(rawMeta);
+      if (!options.success) return denied('INVALID_REQUEST', ...gatewayIssues(options.error, 'meta'));
+      request = structuredClone(action.data);
+      meta = structuredClone(options.data);
     } catch { return denied('INVALID_REQUEST'); }
-    if (request.carrier === 'plan' && (meta.precheck || meta.reconcile)) return denied('INVALID_REQUEST');
     const service = request.carrier === 'plan' ? this.planService(owner) : this.options.keyring.get(request.serviceId);
-    if (!service) return denied('UNKNOWN_SERVICE');
+    if (!service) return denied('UNKNOWN_SERVICE', { path: 'request.serviceId', code: 'UNKNOWN_SERVICE' });
     const hub = await this.options.currentHub();
     let repoAliases: RepoAliases | undefined;
     try { repoAliases = await this.resolveRepoAliases(owner, service, request, hub); }
     catch { return denied('REPO_IDENTITY_UNVERIFIED'); }
     const c = classifyRequest({ service, request, meta, owner, hub, repoAliases, hubRepoIds: this.options.hubRepoIds });
-    if (c.tier === 'DENY') return denied(c.reason);
+    if (c.tier === 'DENY') {
+      if (c.reason === 'WRONG_SERVICE') return wrongCarrier('request.carrier', service.kind, request.carrier);
+      if (c.reason === 'AUDIENCE_DENIED') return denied(c.reason, { path: 'request.serviceId', code: c.reason });
+      return denied(c.reason);
+    }
     if (service.kind === 'ssh' && service.auth.kind === 'http-minted-ephemeral') {
       const issuer = this.options.keyring.get(service.auth.issuerServiceId);
       if (!issuer || !visible(issuer.level, owner.audience)) return denied('AUDIENCE_DENIED');
     }
     if (!c.read && !service.canWrite) return denied('MISSING_WRITE_IDENTITY');
+    const ids = request.carrier === 'plan' ? [] : [service.id];
+    let level = service.level;
+    for (const key of ['precheck', 'reconcile'] as const) {
+      const spec = meta[key];
+      if (!spec) continue;
+      const path = `meta.${key}`;
+      if (request.carrier === 'plan' || c.tier === 'AUTO')
+        return denied('INVALID_REQUEST', { path, code: 'UNSUPPORTED_METADATA' });
+      const target = this.options.keyring.get(spec.serviceId);
+      if (!target || !visible(target.level, owner.audience))
+        return denied('AUDIENCE_DENIED', { path: path + '.serviceId', code: 'AUDIENCE_DENIED' });
+      if (target.kind !== spec.carrier) return wrongCarrier(path + '.carrier', target.kind, spec.carrier);
+      // Check the future read's route and query without sending it or inspecting a pre-write response.
+      if (key === 'reconcile') {
+        if (spec.query) {
+          try { queryString(spec.query); }
+          catch { return denied('INVALID_REQUEST', { path: path + '.query', code: 'INVALID_QUERY' }); }
+        }
+        const read = classifyRequest({ owner, service: target, request: readbackRequest(spec, 'auto') });
+        if (read.tier !== 'AUTO' || !read.read) return denied('INVALID_REQUEST', read.reason === 'INVALID_QUERY'
+          ? { path: path + '.query', code: 'INVALID_QUERY' } : { path: path + '.path', code: 'PATH_DENIED' });
+      }
+      ids.push(target.id);
+      level = maxClassification(level, target.level);
+    }
     if (c.tier === 'AUTO') return this.automatic(owner, sessionId, request, service, meta, c, repoAliases);
     let protectionEpoch: number;
     try { protectionEpoch = await this.protection({ ...c, serviceId: service.id }); }
     catch { return denied('PROTECTION_HELD'); }
-    const ids = request.carrier === 'plan' ? [] : [service.id];
-    let level = service.level;
     let baseline;
-    try {
-      for (const spec of [meta.precheck, meta.reconcile]) {
-        if (!spec) continue;
-        const target = this.service(spec.serviceId, owner);
-        if (target.kind !== spec.carrier) return denied('WRONG_SERVICE');
-        ids.push(target.id);
-        level = maxClassification(level, target.level);
-      }
-      baseline = await this.baseline(owner, meta.precheck);
-    } catch { return denied('PRECHECK_FAILED'); }
+    try { baseline = await this.baseline(owner, meta.precheck); }
+    catch (error) { return denied('PRECHECK_FAILED', precheckIssue(error)); }
     const { minApprovers, eligibleApprovers } = this.approvers(hub, request, c, repoAliases);
     const eligible = await this.ruleAllows(hub, request, owner, c.autoApproveRuleId, repoAliases);
     if (!eligible && eligibleApprovers.length < minApprovers) return denied('INSUFFICIENT_ELIGIBLE_APPROVERS');

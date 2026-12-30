@@ -274,6 +274,10 @@ it('sends contract-valid requests for all carriers, keeps metadata separate and 
     commitMessage: 'change', changes: [{ path: 'sample', content: 'value' }] } };
   const scope = { project: 'demo', environment: 'dev', resourceScope: 'repo', minApprovers: 1 };
   const gated = { outcome: 'gated', tier: 'GATED', proposal: { id: proposalId, ...scope, frozenRequest: push } };
+  reply.value = { outcome: 'denied', tier: 'DENY', reason: 'WRONG_SERVICE',
+    issues: [{ path: 'meta.precheck.carrier', code: 'WRONG_SERVICE', expectedCarrier: 'git', providedCarrier: 'http' }] };
+  for (const [name, args] of [['detent_http', http], ['detent_git', push], ['detent_cli', cli]] as const)
+    expect(await call(name, { ...args, meta })).toEqual(reply.value);
   reply.value = gated;
   const summary = { outcome: 'gated', tier: 'GATED', proposalId, status: 'gated', ...scope };
   expect(await call('detent_git', push)).toEqual({ ...summary, awaitingTurnExit: true });

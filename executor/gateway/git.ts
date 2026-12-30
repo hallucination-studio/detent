@@ -48,6 +48,10 @@ async function api(s: Service<'git'>, path: string, opts: GitOptions, method = '
     throw error;
   });
   const result = { status: response.status, headers: response.headers };
+  if (method !== 'HEAD' && mode === 'json' && [204, 205].includes(response.status)) {
+    await response.body?.cancel();
+    throw Error('INVALID_RESPONSE');
+  }
   if (method === 'HEAD' || response.status < 200 || [204, 205, 304].includes(response.status)) {
     await response.body?.cancel();
     return { ...result, data: null };

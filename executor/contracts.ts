@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { canonical } from './canonical.ts';
 
 export const EMPTY_REPO_REVISION = '0'.repeat(40);
 export const DEFAULT_WORK_BRANCH_PREFIXES = ['detent/'] as const;
@@ -315,27 +316,41 @@ export interface ServiceSummary {
 export type RatchetTier = 'AUTO' | 'GATED' | 'DENY';
 type GatewayCarrier = ServiceSpec['kind'] | 'plan';
 
-const precheckSpecSchema = z.strictObject({
+const readbackPointer = z.string().startsWith('/').refine(p => !/~(?![01])/.test(p), 'Invalid JSON pointer escape');
+const readbackFields = {
   carrier: z.enum(['http', 'git']),
   serviceId: idString,
   path: z.string().startsWith('/'),
   query: z.record(z.string(), z.string()).optional(),
-  jsonPointer: z.string().startsWith('/').optional(),
+};
+const precheckSpecSchema = z.strictObject({
+  ...readbackFields,
+  jsonPointer: readbackPointer.optional(),
   expectedValue: z.unknown().optional(),
   expectedEtag: z.string().min(1).max(256).optional(),
 });
 export type PrecheckSpec = z.infer<typeof precheckSpecSchema>;
 
 const reconcileSpecSchema = z.strictObject({
-  carrier: z.enum(['http', 'git']),
-  serviceId: idString,
-  path: z.string().startsWith('/'),
-  query: z.record(z.string(), z.string()).optional(),
-  matchPointer: z.string().startsWith('/').optional(),
+  ...readbackFields,
+  matchPointer: readbackPointer.optional(),
   matchValue: z.unknown().optional(),
   successValues: z.array(z.unknown()).nonempty().optional(),
   failureValues: z.array(z.unknown()).nonempty().optional(),
-  statusPointer: z.string().startsWith('/').optional(),
+  statusPointer: readbackPointer.optional(),
+}).superRefine((spec, ctx) => {
+  if (spec.successValues && spec.failureValues) {
+    const success = new Set(spec.successValues.map(canonical));
+    if (spec.failureValues.some(value => success.has(canonical(value))))
+      ctx.addIssue({ code: 'custom', path: ['failureValues'], message: 'successValues and failureValues must be disjoint' });
+  }
+  if (spec.matchPointer && spec.matchValue === undefined)
+    ctx.addIssue({ code: 'custom', path: ['matchValue'], message: 'matchPointer requires matchValue' });
+  if (!spec.matchPointer && spec.matchValue !== undefined)
+    ctx.addIssue({ code: 'custom', path: ['matchPointer'], message: 'matchValue requires matchPointer' });
+  if (!spec.successValues && !spec.failureValues && (spec.statusPointer || !spec.matchPointer && spec.matchValue === undefined))
+    ctx.addIssue({ code: 'custom', path: [spec.statusPointer ? 'statusPointer' : 'successValues'],
+      message: 'Provide successValues or failureValues, or use a match pair alone' });
 });
 export type ReconcileSpec = z.infer<typeof reconcileSpecSchema>;
 
@@ -521,6 +536,49 @@ export interface ExecutionReceipt {
   readonly signature?: string;
 }
 
+export interface GatewayIssue {
+  readonly path: string;
+  readonly code: string;
+  readonly message?: string;
+  readonly expectedCarrier?: GatewayCarrier;
+  readonly providedCarrier?: GatewayCarrier;
+  readonly status?: number;
+}
+
+function flattenUnionIssues(issues: readonly z.core.$ZodIssue[], prefix: readonly PropertyKey[] = []): {
+  path: readonly PropertyKey[]; code: string; message: string;
+}[] {
+  const isDiscMismatch = (sub: z.core.$ZodIssue) => sub.path.length === 1 && sub.path[0] === 'carrier' &&
+    (sub.code === 'invalid_value' || sub.code === 'invalid_type');
+  const isMissingAction = (branch: readonly z.core.$ZodIssue[]) => branch.some(sub =>
+    sub.code === 'invalid_union' && 'note' in sub && sub.path.length === 1 && sub.path[0] === 'action');
+  const out: { path: readonly PropertyKey[]; code: string; message: string }[] = [];
+  for (const issue of issues) {
+    const path = [...prefix, ...issue.path];
+    if (issue.code === 'invalid_union' && Array.isArray(issue.errors)) {
+      const carrierMatched = issue.errors.filter(branch => branch.length > 0 && !branch.some(isDiscMismatch));
+      const matching = carrierMatched.length === 1 && !isMissingAction(carrierMatched[0])
+        ? carrierMatched
+        : carrierMatched.filter(branch => !isMissingAction(branch));
+      if (matching.length === 1) {
+        out.push(...flattenUnionIssues(matching[0], path));
+        continue;
+      }
+    }
+    out.push({ path, code: issue.code,
+      message: issue.code === 'unrecognized_keys' ? 'Unexpected field' : issue.message });
+  }
+  return out;
+}
+
+// Stop before arbitrary map keys. Zod's default messages can include caller-supplied keys.
+export function gatewayIssues(error: z.ZodError, root?: 'request' | 'meta'): GatewayIssue[] {
+  return flattenUnionIssues(error.issues, root ? [root] : []).slice(0, 8).map(issue => {
+    const depth = issue.path[0] === 'meta' && (issue.path[1] === 'precheck' || issue.path[1] === 'reconcile') ? 3 : 2;
+    return { path: issue.path.slice(0, depth).join('.'), code: issue.code, message: issue.message };
+  });
+}
+
 export type GatewayDispatchResult =
   | {
       readonly outcome: 'executed';
@@ -542,6 +600,7 @@ export type GatewayDispatchResult =
     }
   | {
       readonly outcome: 'denied';
+      readonly issues?: readonly GatewayIssue[];
       readonly tier: 'DENY';
       readonly reason: string;
     };

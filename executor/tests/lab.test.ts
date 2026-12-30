@@ -46,7 +46,8 @@ const gateway = `
         return send({ outcome: 'executed', status: 200, data: data.request.responseMode === 'base64' ? 'AP8=' : 'text' });
       case 'missing': return send({ outcome: 'executed', status: 404, data: 'missing file' });
       case 'fail': return res.writeHead(502).end('session-bound private-error');
-      case 'deny': return send({ outcome: 'denied', tier: 'DENY', reason: 'not authorized' });
+      case 'deny': return send({ outcome: 'denied', tier: 'DENY', reason: 'WRONG_SERVICE',
+        issues: [{ path: 'request.carrier', code: 'WRONG_SERVICE', expectedCarrier: 'git', providedCarrier: 'sql' }] });
       case 'pending': return send({ outcome: 'gated', tier: 'GATED', proposal: { id: 'D-1234ABCD', frozenRequest: 'private',
         project: 'app', environment: 'prod', resourceScope: 'app:prod:pending', minApprovers: 2 } });
       case 'gate': return send({ outcome: 'gated', tier: 'GATED', proposal: { id: 'D-1234ABCD', frozenRequest: 'private' },
@@ -107,16 +108,17 @@ it('filters the live request schema by carrier and Git action without changing t
 
 it('dispatches all five carriers with strict gateway fields and file input', () => {
   const check = { carrier: 'http', serviceId: 'api', path: '/check' };
+  const reconcile = { ...check, successValues: [true] };
   writeFileSync(join(root, 'check.json'), JSON.stringify(check));
   writeFileSync(join(root, 'input'), 'hello');
   const cases: [string[], object, object?][] = [
     [['http', 'api', 'post', '/sample', '--query', 'key=x=y', 'b=2', '--header', 'X-Test: abc:def',
       '--data', '@check.json', '--content-type', 'application/json', '--response-mode', 'tail', '--read-only',
       '--summary', 'inspect', '--project', 'app', '--env', 'staging', '--precheck', '@check.json',
-      '--reconcile', JSON.stringify(check), '--rollback', 'restore version', '--target-scope', 'app:test'],
+      '--reconcile', JSON.stringify(reconcile), '--rollback', 'restore version', '--target-scope', 'app:test'],
     { carrier: 'http', serviceId: 'api', method: 'POST', path: '/sample', query: { key: 'x=y', b: '2' },
       headers: { 'X-Test': 'abc:def' }, body: check, contentType: 'application/json', responseMode: 'tail', readOnly: true },
-    { summary: 'inspect', project: 'app', environment: 'staging', precheck: check, reconcile: check,
+    { summary: 'inspect', project: 'app', environment: 'staging', precheck: check, reconcile,
       rollbackHint: 'restore version', targetScope: 'app:test' }],
     [['git', 'svc', 'api_get', '--json', '{"path":"projects/42/hooks"}'],
     { carrier: 'git', serviceId: 'svc', action: 'api_get', path: '/projects/42/hooks' }],
@@ -194,7 +196,8 @@ it('preserves gated receipts, omits frozen requests, and separates denial from H
   expect(cli(['ssh', 'pending', 'apply'])).toEqual({ outcome: 'gated', tier: 'GATED', status: 'gated',
     proposalId: 'D-1234ABCD', project: 'app', environment: 'prod', resourceScope: 'app:prod:pending',
     minApprovers: 2, awaitingTurnExit: true });
-  expect(cli(['sql', 'deny', 'select 1'], 3).outcome).toBe('denied');
+  expect(cli(['sql', 'deny', 'select 1'], 3)).toEqual({ outcome: 'denied', tier: 'DENY', reason: 'WRONG_SERVICE',
+    issues: [{ path: 'request.carrier', code: 'WRONG_SERVICE', expectedCarrier: 'git', providedCarrier: 'sql' }] });
   expect(cli(['sql', 'fail', 'select 1'], 1)).toBeUndefined();
   expect(cli(['sql', 'redact', 'select 1']).data).toEqual({
     password: '[redacted]', self: '[redacted]', fields: [{ '[redacted]': 'key', 'set-cookie': '[redacted]' }],

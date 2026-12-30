@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import { expect, it, vi, type TestContext } from 'vitest';
 import { ledgerFixture } from './ledger-fixture.ts';
 import { renderApprovalCard, renderReceiptCard } from '../cards.ts';
-import { gatewayActionRequestSchema, hubGovernanceSchema, matchesBranchPattern, type ActionProposal, type GatewayActionRequest,
-  type GatewayCallMeta, type GatewayService, type HubSnapshot, type Partition } from '../contracts.ts';
+import { gatewayActionRequestSchema, gatewayCallMetaSchema, hubGovernanceSchema, matchesBranchPattern, type ActionProposal, type GatewayActionRequest,
+  type GatewayCallMeta, type PrecheckSpec, type ReconcileSpec, type GatewayService, type HubSnapshot, type Partition } from '../contracts.ts';
 import { authorityFromVerifier } from '../gateway/authority.ts';
 import { classifySqlError, resolveSqlSsl } from '../exchange/sql.ts';
 import { executeHttpExchange, scrub } from '../exchange/http.ts';
@@ -754,6 +754,103 @@ it('enforces SSH host pins and CLI env injection without returning host credenti
     .toMatchObject({ tier: 'DENY' });
 });
 
+it('locates carrier mismatches without changing the primary action or probing hidden services', async ctx => {
+  const fetch = vi.fn(async () => Response.json({}));
+  const { gateway } = setup(ctx, { fetch });
+  const read = { carrier: 'http', serviceId: 'git', path: '/state' } as const;
+  const mismatch = (path: string) => ({ tier: 'DENY', outcome: 'denied', reason: 'WRONG_SERVICE',
+    issues: [{ path, code: 'WRONG_SERVICE', expectedCarrier: 'git', providedCarrier: 'http' }] });
+  expect(await gateway.dispatch(owner, 's', http('POST', '/', { serviceId: 'git' }))).toEqual(mismatch('request.carrier'));
+  expect(await gateway.dispatch(owner, 's', http('POST', '/', { serviceId: 'missing' })))
+    .toMatchObject({ reason: 'UNKNOWN_SERVICE', issues: [{ path: 'request.serviceId' }] });
+  for (const key of ['precheck', 'reconcile']) {
+    const spec = key === 'precheck' ? read : { ...read, successValues: [true] };
+    expect(await gateway.dispatch(owner, 's', merge, { [key]: spec })).toEqual(mismatch('meta.' + key + '.carrier'));
+    for (const serviceId of ['sql', 'missing']) {
+      expect(await gateway.dispatch({ ...owner, audience: 'internal' }, 's', http('POST'), { [key]: { ...spec, serviceId } }))
+        .toEqual({ tier: 'DENY', outcome: 'denied', reason: 'AUDIENCE_DENIED',
+          issues: [{ path: 'meta.' + key + '.serviceId', code: 'AUDIENCE_DENIED' }] });
+    }
+  }
+  expect(await gateway.dispatch(owner, 's', http(), { precheck: { ...precheck, serviceId: 'missing' } }))
+    .toMatchObject({ reason: 'INVALID_REQUEST', issues: [{ path: 'meta.precheck', code: 'UNSUPPORTED_METADATA' }] });
+  expect(await gateway.dispatch(owner, 's', merge, { reconcile: { ...read, serviceId: 'api',
+    path: '/admin/secret', successValues: [true] } })).toMatchObject({ reason: 'INVALID_REQUEST',
+      issues: [{ path: 'meta.reconcile.path', code: 'PATH_DENIED' }] });
+  expect(await gateway.dispatch(owner, 's', merge, { reconcile: { carrier: 'git', serviceId: 'git',
+    path: '/projects/7/merge_requests/9', query: { state: '' }, successValues: [true] } }))
+    .toMatchObject({ reason: 'INVALID_REQUEST', issues: [{ path: 'meta.reconcile.query', code: 'INVALID_QUERY' }] });
+  expect(await gateway.dispatch(owner, 's', { carrier: 'http', serviceId: 'api', method: 'BOGUS', path: '/' } as unknown as GatewayActionRequest))
+    .toMatchObject({ reason: 'INVALID_REQUEST', issues: [{ path: 'request.method', code: 'invalid_value' }] });
+  expect(await gateway.dispatch(owner, 's', { carrier: 'git', serviceId: 'git', action: 'merge_mr',
+    repo: 7, mrIid: -1, expectedSourceSha: 'bad' } as unknown as GatewayActionRequest))
+    .toMatchObject({ reason: 'INVALID_REQUEST', issues: expect.arrayContaining([
+      expect.objectContaining({ path: 'request.mrIid' }),
+      expect.objectContaining({ path: 'request.expectedSourceSha' }),
+    ]) });
+  expect(await gateway.dispatch(owner, 's', { carrier: 'bogus', serviceId: 'api' } as unknown as GatewayActionRequest))
+    .toMatchObject({ reason: 'INVALID_REQUEST', issues: [{ path: 'request', code: 'invalid_union' }] });
+  expect(fetch).not.toHaveBeenCalled();
+  expect(await gateway.dispatch(owner, 's', merge)).toMatchObject({ tier: 'GATED' });
+});
+
+it('rejects incomplete readback conditions and retains whole-value and match-only comparisons', async ctx => {
+  const { gateway } = setup(ctx);
+  const read = { carrier: 'http', serviceId: 'api', path: '/state' } as const;
+  for (const [fields, field] of [
+    [{ matchPointer: '/state', successValues: ['ok'] }, 'matchValue'],
+    [{ matchValue: null }, 'matchPointer'], [{ statusPointer: '/state' }, 'statusPointer'],
+    [{}, 'successValues'], [{ statusPointer: '/bad~2', failureValues: [false] }, 'statusPointer'],
+    [{ successValues: [{ a: 1, b: 2 }], failureValues: [{ b: 2, a: 1 }] }, 'failureValues'],
+  ] satisfies [Partial<ReconcileSpec>, string][]) {
+    const result = await gateway.dispatch(owner, 's', merge, { reconcile: { ...read, ...fields } });
+    expect(result).toMatchObject({ reason: 'INVALID_REQUEST',
+      issues: expect.arrayContaining([expect.objectContaining({ path: 'meta.reconcile.' + field })]) });
+  }
+  for (const fields of [{ matchPointer: '/id', matchValue: null }, { successValues: [false] },
+    { statusPointer: '/state', failureValues: ['failed'] }])
+    expect(gatewayCallMetaSchema.safeParse({ reconcile: { ...read, ...fields } }).success).toBe(true);
+  expect(await gateway.dispatch(owner, 's', merge, { precheck: { ...read, jsonPointer: '/~' } }))
+    .toMatchObject({ reason: 'INVALID_REQUEST', issues: [{ path: 'meta.precheck.jsonPointer' }] });
+});
+
+it('returns only bounded precheck facts for failed reads and stale baselines', async ctx => {
+  const secret = env.READ_TOKEN;
+  const cases: [() => Response, Partial<PrecheckSpec>, string, string, number?][] = [
+    [() => new Response(secret, { status: 302, headers: { location: '/login' } }), {}, 'path', 'REDIRECT_DENIED', 302],
+    [() => new Response(secret, { status: 404 }), {}, 'path', 'HTTP_STATUS', 404],
+    [() => new Response('<html>' + secret), {}, 'path', 'NON_JSON'],
+    [() => new Response(null, { status: 204 }), { expectedValue: null }, 'path', 'NON_JSON'],
+    [() => new Response(null, { status: 205 }), { expectedValue: null }, 'path', 'NON_JSON'],
+    [() => new Response('x'.repeat((2 << 20) + 1)), {}, 'path', 'TRUNCATED'],
+    [() => Response.json({ secret }), {}, 'jsonPointer', 'POINTER_MISSING'],
+    [() => Response.json({ revision: secret }), { expectedValue: 2 }, 'expectedValue', 'VALUE_MISMATCH'],
+    [() => Response.json({ revision: 1 }), { expectedEtag: '"old"' }, 'expectedEtag', 'ETAG_MISMATCH'],
+    [() => Response.json({ revision: 1 }, { headers: { etag: '"' + secret + '"' } }), {}, 'path', 'INVALID_ETAG'],
+    [() => Response.json({ revision: 1 }, { headers: { etag: '*' } }), {}, 'path', 'INVALID_ETAG'],
+    [() => { throw Error(secret); }, {}, '', 'LOOKUP_FAILED'],
+  ];
+  for (const [response, extra, field, code, status] of cases) {
+    const fetch = vi.fn(async () => response());
+    const { gateway } = setup(ctx, { fetch });
+    expect(await gateway.dispatch(owner, 's', http('POST'), { precheck: { ...precheck, ...extra } }))
+      .toEqual({ tier: 'DENY', outcome: 'denied', reason: 'PRECHECK_FAILED',
+        issues: [{ path: field ? 'meta.precheck.' + field : 'meta.precheck', code, ...(status && { status }) }] });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  }
+  const nullGateway = setup(ctx, { fetch: async () => new Response('null', { status: 200, headers: { 'content-type': 'application/json' } }) }).gateway;
+  expect(await nullGateway.dispatch(owner, 's', http('POST'),
+    { precheck: { carrier: 'http', serviceId: 'api', path: '/version', expectedValue: null } }))
+    .toMatchObject({ outcome: 'gated', tier: 'GATED' });
+  for (const status of [204, 205]) {
+    const gitGateway = setup(ctx, { fetch: async () => new Response(null, { status }) }).gateway;
+    expect(await gitGateway.dispatch(owner, 's', http('POST'),
+      { precheck: { carrier: 'git', serviceId: 'git', path: '/projects/7', expectedValue: null } }))
+      .toEqual({ tier: 'DENY', outcome: 'denied', reason: 'PRECHECK_FAILED',
+        issues: [{ path: 'meta.precheck.path', code: 'NON_JSON' }] });
+  }
+});
+
 it('counts distinct humans, binds each source once, and aborts a changed baseline before sending', async ctx => {
   let reads = 0, writes = 0;
   const { gateway, events, grants } = setup(ctx, { fetch: async (_, init) => {
@@ -1263,6 +1360,10 @@ it('binds Lab routes to an immutable owner and session and isolates receipts aft
     expect(bad.data.error).toBe('INVALID_REQUEST');
     expect(Array.isArray(bad.data.issues) && bad.data.issues.length > 0).toBe(true);
     expect(JSON.stringify(bad.data)).not.toContain('do-not-echo');
+    const invalid = await request('dispatch', token, { request: merge, meta: { reconcile: {
+      carrier: 'http', serviceId: 'git', path: '/state', matchPointer: '/state', successValues: ['merged'] } } });
+    expect(invalid).toMatchObject({ status: 400, data: { error: 'INVALID_REQUEST',
+      issues: [{ path: 'meta.reconcile.matchValue', code: 'custom', message: 'matchPointer requires matchValue' }] } });
     expect((await request('dispatch', token, { request: http() })).status).toBe(200);
     expect((await request('read-mark', token)).data).toMatchObject({ sessionId: 'bound', readCount: 1 });
     expect((await request('read-mark', other)).data).toBeNull();

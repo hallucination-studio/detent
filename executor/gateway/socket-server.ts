@@ -4,7 +4,7 @@ import { chmodSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { isAbsolute } from 'node:path';
 import { z } from 'zod';
-import { gatewayActionRequestSchema, gatewayCallMetaSchema, hubGovernanceSchema, partitionSchema, visible, watchSpecSchema,
+import { gatewayActionRequestSchema, gatewayCallMetaSchema, gatewayIssues, hubGovernanceSchema, partitionSchema, visible, watchSpecSchema,
   type GatewayService, type Partition, type WatchSpec } from '../contracts.ts';
 import { changeLimit, digest } from '../seal.ts';
 import { jsonBody } from '../server.ts';
@@ -99,7 +99,7 @@ export function createGatewaySocketHandler(gateway: GatewayService, signingKey: 
     }
     if (req.method === 'POST' && req.url === '/v1/dispatch') {
       const input = dispatchBody.safeParse(await jsonBody(req, changeLimit));
-      if (!input.success) return reply(400, { error: 'INVALID_REQUEST', issues: safeIssues(input.error) });
+      if (!input.success) return reply(400, { error: 'INVALID_REQUEST', issues: gatewayIssues(input.error) });
       const { request, meta } = input.data;
       if (sessions.get(key(bearer)) !== session) return reply(401, { error: 'UNAUTHORIZED' });
       const result = await gateway.dispatch(owner, sessionId, request, meta);

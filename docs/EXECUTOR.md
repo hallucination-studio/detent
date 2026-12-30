@@ -101,7 +101,11 @@ SSH 和 CLI 的 `--read-only` 仅接受符合自动读取条件的命令。原�
 
 与任一 Keyring Git 服务同源的 HTTP 请求一律不能通过 JEV 自动批准。网关按协议、主机和端口比较来源。通道只在发言人或已批方案的审批人属于提案的 `eligibleApprovers` 时调用 JEV。即使模型返回 `allow`，`authorizeAutoReview` 仍须核验 `jev:<principal>` 的前缀和冻结名单中的身份。资格不符时保留人工审批卡。JEV 发送前检查附件解码内容，回复上限为 65536 字节。只有同一提供方才能复用宿主模型名，兼容接口必须指定模型。
 
-`GatewayCallMeta.precheck` 可用 HTTP 或 Git 回读核对 `expectedEtag` 或指定字段的 `expectedValue`。`reconcile` 可用 `matchPointer`、`matchValue`、`statusPointer` 与终态值查证原尝试。预读不能保证随后写入时版本仍一致。使用目标原生的条件写入、幂等与可核实状态，如实保留无法确认的范围。
+`meta.precheck` 和 `meta.reconcile` 仅用于门禁请求，方案与 AUTO 请求不接受这两个字段。每次回读须显式指定可见的 `serviceId`、匹配的 `carrier`（HTTP 或 Git）和 `path`，不跟随重定向。预检核对 JSON 全文或 `jsonPointer` 指向的值，可指定 `expectedValue` 和 `expectedEtag`。查证时 `matchPointer` 与 `matchValue` 必须成对，可单独判定成功。否则须给出互不重叠的 `successValues` 或 `failureValues`，与 `statusPointer` 指向的值或整个响应比较。
+
+参数错误返回 HTTP 400 和 `issues`。网关拒绝保留 `DENY / denied / reason`，可附 `issues`。按 `path` 区分 `request`、`meta.precheck` 和 `meta.reconcile`，按 `code` 定位原因。可见服务载体不符时给出 `expectedCarrier` 和 `providedCarrier`。回读服务不存在或不可见时统一返回 `AUDIENCE_DENIED`。预检失败只报告类别和适用的 HTTP `status`，不返回响应正文、比较值或原始错误。
+
+预读不能保证随后写入时版本仍一致。使用目标原生的条件写入、幂等与可核实状态，如实保留无法确认的范围。
 
 门禁写入优先用显式幂等键去重，其次使用请求与基线摘要。两者均缺失时，效果绑定提案编号。同一提案的回执丢失只能查证。自动写入仍受止血与账本可用性约束，未指定幂等键时，发送前失败或目标明确拒绝且未生效才可重试。
 

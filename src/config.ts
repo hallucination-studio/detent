@@ -31,7 +31,13 @@ const secretSchema = z.string().regex(/^[!-~]{16,256}$/)
 export const hookSecretsSchema = z.array(secretSchema).min(1).max(2).refine(unique)
 const file = z.string().regex(/^\/[^\0]+$/)
 const port = z.coerce.number().int().min(1).max(65535)
-const endpoint = 'https://api.deepseek.com/anthropic'
+export const modelOptionsSchema = z.strictObject({
+  provider: z.literal('deepseek-official').default('deepseek-official'),
+  model: z.enum(['deepseek-v4-pro','deepseek-flash']).default('deepseek-v4-pro'),
+  baseURL: z.literal('https://api.deepseek.com/anthropic').default('https://api.deepseek.com/anthropic'),
+  apiKeyEnv: z.string().regex(/^[A-Z][A-Z0-9_]{0,95}_API_KEY$/)
+    .refine(key => !/gitlab|mysql|prometheus|password|secret|token|hook/i.test(key)).default('DEEPSEEK_API_KEY'),
+})
 export interface ModelConfig {
   provider?: string
   model?: string
@@ -46,10 +52,10 @@ const envSchema = z.object({
   DETENT_MYSQL_USER: z.string().regex(/^[a-zA-Z0-9_-]{1,32}$/).default('detent'),
   DETENT_MYSQL_DATABASE: z.string().regex(/^[a-zA-Z0-9_]{1,64}$/).default('detent'),
   DETENT_MYSQL_PASSWORD_FILE: file.optional(), DETENT_MYSQL_CA_FILE: file.optional(),
-  DETENT_MODEL_PROVIDER: z.literal('deepseek-official').default('deepseek-official'),
-  DETENT_MODEL: z.enum(['deepseek-v4-pro','deepseek-flash']).default('deepseek-v4-pro'),
-  DETENT_MODEL_BASE_URL: z.literal(endpoint).default(endpoint),
-  DETENT_MODEL_API_KEY_ENV: z.string().regex(/^[A-Z][A-Z0-9_]{0,95}_API_KEY$/).default('DEEPSEEK_API_KEY'),
+  DETENT_MODEL_PROVIDER: modelOptionsSchema.shape.provider,
+  DETENT_MODEL: modelOptionsSchema.shape.model,
+  DETENT_MODEL_BASE_URL: modelOptionsSchema.shape.baseURL,
+  DETENT_MODEL_API_KEY_ENV: modelOptionsSchema.shape.apiKeyEnv,
   DETENT_TLS_PROXY: z.enum(['0','1']).default('0'),
   DETENT_MODE: z.enum(['dev','production']).default('production'),
 })

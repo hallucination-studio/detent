@@ -54,6 +54,8 @@ export interface HubCatalogDeps {
   materializeSnapshot?: typeof materialize
 }
 
+type ActiveState = Awaited<ReturnType<HubRepository['active']>>
+
 interface HubGroup {
   key: string
   instance: string
@@ -170,17 +172,23 @@ export class HubCatalog {
     const group = this.hubGroups.get(hubGroupKey(target.instance, target.hubProjectId))
     check(group && group.protectedRef === target.protectedRef, 'NOT_BOUND')
 
-    const states = new Map<string, { generation: bigint; revision: string | null; blocked: boolean }>()
-    for (const b of group.enrollments) {
-      states.set(b.project, await this.deps.repository.active(b.project))
-    }
+    return this.publish(group, await this.readHeads(group), fetched)
+  }
 
+  private async readHeads(group:HubGroup) {
+    return new Map(await Promise.all(group.enrollments.map(async b =>
+      [b.project, await this.deps.repository.active(b.project)] as const)))
+  }
+
+  private block(group:HubGroup, states:ReadonlyMap<string,ActiveState>) {
+    return this.commitCas(group.enrollments.map(b => ({
+      project:b.project, expected:states.get(b.project)!.generation, candidate:null,
+    })))
+  }
+
+  private async publish(group:HubGroup, states:ReadonlyMap<string,ActiveState>, fetched:ProtectedRefSnapshot) {
     if (fetched.fastForward === false || !shaSchema.safeParse(fetched.revision).success) {
-      const ok = await this.commitCas(group.enrollments.map(b => ({
-        project: b.project,
-        expected: states.get(b.project)!.generation,
-        candidate: null,
-      })))
+      const ok = await this.block(group, states)
       return { activated: false, blocked: ok, conflict: !ok, revision: fetched.revision }
     }
 
@@ -188,11 +196,7 @@ export class HubCatalog {
     try {
       validated = validateSnapshot(fetched.revision, fetched.files, group.enrollments)
     } catch {
-      const ok = await this.commitCas(group.enrollments.map(b => ({
-        project: b.project,
-        expected: states.get(b.project)!.generation,
-        candidate: null,
-      })))
+      const ok = await this.block(group, states)
       return { activated: false, blocked: ok, conflict: !ok, revision: fetched.revision }
     }
 
@@ -213,18 +217,29 @@ export class HubCatalog {
   async refresh(): Promise<void> {
     if (!this.deps.loader) return
     for (const group of this.hubGroups.values()) {
-      const activeList = await Promise.all(group.enrollments.map(b => this.deps.repository.active(b.project)))
+      // Fence the result by the heads observed before the network read.
+      const states = await this.readHeads(group)
+      const activeList = [...states.values()]
       const firstRev = activeList[0]?.revision ?? null
-      const uniform = firstRev !== null && activeList.every(a => !a.blocked && a.revision === firstRev)
-      const fetched = await this.deps.loader({
-        instance: group.instance,
-        hubProjectId: group.hubProjectId,
-        protectedRef: group.protectedRef,
-        lastRevision: uniform ? firstRev : null,
-      })
-      if (!fetched) continue
-      if (uniform && fetched.revision === firstRev && fetched.fastForward !== false) continue
-      await this.activate(group, fetched)
+      if (!activeList.every(a => a.revision === firstRev)) {
+        if (activeList.some(a => !a.blocked)) await this.block(group, states)
+        continue
+      }
+      let fetched:ProtectedRefSnapshot|null
+      try {
+        fetched = await this.deps.loader({
+          instance: group.instance,
+          hubProjectId: group.hubProjectId,
+          protectedRef: group.protectedRef,
+          lastRevision: firstRev,
+        })
+      } catch (error) {
+        if (!(error instanceof SafeError) || error.code !== 'HUB_INVALID') throw error
+        if (activeList.some(a => !a.blocked)) await this.block(group, states)
+        continue
+      }
+      if (!fetched || (fetched.revision === firstRev && fetched.fastForward !== false)) continue
+      await this.publish(group, states, fetched)
     }
   }
 
@@ -322,7 +337,7 @@ export class HubCatalog {
 }
 
 export interface GitLabProtectedRefLoaderDeps {
-  token(instance: string): string
+  token(instance: string, target: ProtectedRefTarget): string
   fetch?: typeof globalThis.fetch
   timeoutMs?: number
 }
@@ -334,7 +349,7 @@ export function createGitLabProtectedRefLoader(deps: GitLabProtectedRefLoaderDep
   return async target => {
     const origin = new URL(target.instance).origin
     check(origin === target.instance && origin.startsWith('https://'), 'CONFIG_INVALID')
-    const token = deps.token(origin)
+    const token = deps.token(origin, target)
     check(token.length > 0, 'CONFIG_INVALID')
     const pid = encodeURIComponent(target.hubProjectId)
     const branchName = target.protectedRef.startsWith('refs/heads/')
@@ -350,7 +365,7 @@ export function createGitLabProtectedRefLoader(deps: GitLabProtectedRefLoaderDep
         signal: AbortSignal.timeout(timeoutMs),
       })
       if (!response.ok) throw new SafeError(response.status === 404 ? 'HUB_INVALID' : 'UNAVAILABLE')
-      return response.json()
+      return response.json().catch(() => {throw new SafeError('HUB_INVALID')})
     }
 
     const branch = await apiJson(`/repository/branches/${ref}`) as Record<string, unknown>
@@ -364,18 +379,20 @@ export function createGitLabProtectedRefLoader(deps: GitLabProtectedRefLoaderDep
     if (target.lastRevision) {
       const cmp = await apiJson(`/repository/compare?from=${encodeURIComponent(target.lastRevision)}&to=${encodeURIComponent(revision)}`) as Record<string, unknown>
       const revCmp = await apiJson(`/repository/compare?from=${encodeURIComponent(revision)}&to=${encodeURIComponent(target.lastRevision)}`) as Record<string, unknown>
-      const ahead = Array.isArray(cmp?.commits) ? cmp.commits.length : 0
-      const behind = Array.isArray(revCmp?.commits) ? revCmp.commits.length : 0
-      if (behind > 0 || ahead === 0) fastForward = false
+      check(Array.isArray(cmp?.commits) && Array.isArray(revCmp?.commits) &&
+        cmp.compare_timeout !== true && revCmp.compare_timeout !== true, 'HUB_INVALID')
+      if (revCmp.commits.length > 0 || cmp.commits.length === 0) fastForward = false
     }
     if (!fastForward) return { revision, files: [], fastForward: false }
 
     const files: HubFile[] = []
     for (let page = 1; page <= 10; page++) {
       const entries = await apiJson(`/repository/tree?ref=${encodeURIComponent(revision)}&recursive=true&per_page=100&page=${page}`) as Array<Record<string, unknown>>
-      if (!Array.isArray(entries) || entries.length === 0) break
+      check(Array.isArray(entries) && entries.length <= 100, 'HUB_INVALID')
       for (const entry of entries) {
+        check(entry && typeof entry === 'object', 'HUB_INVALID')
         if (entry.type === 'tree') continue
+        check(entry.type === 'blob', 'HUB_INVALID')
         check(files.length < 512, 'HUB_INVALID')
         const path = String(entry.path ?? '')
         const mode = String(entry.mode ?? '')
@@ -391,8 +408,8 @@ export function createGitLabProtectedRefLoader(deps: GitLabProtectedRefLoaderDep
         const content = await rawResp.text()
         files.push({ path, mode, content })
       }
-      if (entries.length < 100) break
+      if (entries.length < 100) return { revision, files, fastForward: true }
     }
-    return { revision, files, fastForward: true }
+    throw new SafeError('HUB_INVALID')
   }
 }

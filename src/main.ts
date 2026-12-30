@@ -5,6 +5,8 @@ import { hookSecretsSchema, loadConfig, type Config, type Enrollment } from './c
 import { envelopeSchema, shaSchema, type Envelope, type WakeDecision } from './contracts/domain.js'
 import { check, SafeError, safeError } from './contracts/errors.js'
 import { connectStore, type Store } from './db/index.js'
+import { createDispatcher, type DispatcherDeps } from './dsh/delivery.js'
+import { createGitLabProtectedRefLoader, HubCatalog } from './hub/catalog.js'
 import { MAX_BODY } from './ingress/adapter.js'
 import { createGitLabAdapter, type GitLabIngressDeps } from './ingress/gitlab.js'
 import { createImAdapter, type ImDeps } from './ingress/im.js'
@@ -183,4 +185,51 @@ export async function serve(server:ReturnType<typeof httpServer>,port:number,
       check(results.every(r=>r.status==='fulfilled'),'UNAVAILABLE')
     } finally {clearTimeout(timer)}
   }
+}
+
+export interface ServiceDeps {
+  connect?: typeof connectStore
+  fetch?: typeof globalThis.fetch
+  integrations?: Integrations
+  openHost?: DispatcherDeps['openHost']
+}
+
+export async function startService(config:Config,signal:AbortSignal,deps:ServiceDeps={}) {
+  if(signal.aborted) return
+  check(config.mode==='dev'||config.tlsProxy,'CONFIG_INVALID')
+  const [secrets,tokens]=await Promise.all([
+    secretMap(config.hookSecretsFile,config.enrollments,true),
+    secretMap(config.gitlabTokenFile,config.enrollments,false),
+  ]).catch(()=>{throw new SafeError('CONFIG_INVALID')})
+  if(signal.aborted) return
+  const store=await (deps.connect??connectStore)(config)
+  let hub:HubCatalog|undefined
+  try {
+    await store.migrate()
+    if(signal.aborted) return
+    const loader=createGitLabProtectedRefLoader({fetch:deps.fetch,token(instance,target){
+      const binding=config.enrollments.find(b=>b.instance===instance && b.hubProjectId===target.hubProjectId &&
+        b.protectedRef===target.protectedRef)
+      check(binding,'NOT_BOUND')
+      return tokens(binding.installationId)[0]!
+    }})
+    const catalog=hub=new HubCatalog({repository:store.hub,enrollments:config.enrollments,loader})
+    await catalog.refresh()
+    const server=httpServer(config,createAdmission(store),secrets,deps.integrations)
+    const dispatcher=createDispatcher({repositories:store,modelConfig:config.modelConfig,
+      skillRoots:catalog.skillRoots.bind(catalog),decide:catalog.decide.bind(catalog),openHost:deps.openHost})
+    await serve(server,config.port,store,catalog,dispatcher,signal)
+  } finally {
+    try {await hub?.dispose()} finally {await store.close()}
+  }
+}
+
+if(import.meta.main) {
+  const shutdown=new AbortController()
+  const stop=()=>shutdown.abort()
+  process.once('SIGINT',stop)
+  process.once('SIGTERM',stop)
+  try {await startService(loadConfig(process.env),shutdown.signal)}
+  catch(error) {report(error);process.exitCode=1}
+  finally {process.off('SIGINT',stop);process.off('SIGTERM',stop)}
 }

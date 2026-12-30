@@ -16,22 +16,14 @@ import * as filesystem from '@deepseek-ai/dsh-skill-filesystem'
 import * as skill from '@deepseek-ai/dsh-tool-skill'
 import Fs from '@deepseek-ai/dsh-fs-local'
 import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
-import { z } from 'zod'
+import { modelOptionsSchema, type ModelConfig } from '../config.js'
 import { MysqlPersistence, readLog, type History } from './mysql-persistence.js'
 import { registerTools, type ToolDeps } from '../tools/index.js'
 
 import { childPreset } from '../tools/recipe.js'
 export { childPreset }
 
-const modelOptions = z.strictObject({
-  provider: z.literal('deepseek-official').default('deepseek-official'),
-  model: z.enum(['deepseek-v4-pro', 'deepseek-flash']).default('deepseek-v4-pro'),
-  baseURL: z.literal('https://api.deepseek.com/anthropic').default('https://api.deepseek.com/anthropic'),
-  apiKeyEnv: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/)
-    .refine(key => !/gitlab|mysql|prometheus|password|secret|token|hook/i.test(key))
-    .default('DEEPSEEK_API_KEY'),
-})
-export type ModelConfig = {provider?:string; model?:string; baseURL?:string; apiKeyEnv?:string}
+export type { ModelConfig } from '../config.js'
 
 export interface HostDeps {
   history: History
@@ -46,7 +38,7 @@ export interface HostDeps {
 }
 
 export async function createDshHost(deps: HostDeps) {
-  const config = modelOptions.safeParse(deps.modelConfig === undefined ? {} : deps.modelConfig)
+  const config = modelOptionsSchema.safeParse(deps.modelConfig === undefined ? {} : deps.modelConfig)
   if (!config.success) throw Error('MODEL_DENIED')
   const { provider, model, baseURL, apiKeyEnv } = config.data
   const agentOptions = { provider, model }

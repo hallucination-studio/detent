@@ -5,12 +5,10 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { envelopeSchema, shaSchema, type Envelope, type Outcome, type SafeJSON, type ThreadKey, type WakeDecision } from '../contracts/domain.js'
 import type { ClaimedBatch, Store } from '../db/index.js'
 import { inboxProjection } from '../db/delivery.js'
-import { createDshHost, type DshHost } from './compose.js'
+import { createDshHost, type DshHost, type HostDeps, type ModelConfig } from './compose.js'
 import { bindHistory } from './mysql-persistence.js'
 import { restoreMessage, wakeMessage } from './sources.js'
 
-type ModelConfig = { provider?:string; model?:string; baseURL?:string; apiKeyEnv?:string }
-type HostDeps = Parameters<typeof createDshHost>[0] & { modelConfig?:ModelConfig }
 type Repositories = Pick<Store,'claim'|'renew'|'assertLease'|'release'|'history'|'saveMessage'|
   'saveRecovery'|'lookupWake'|'markDelivered'|'settle'> & Partial<Pick<Store,'leaseSeconds'>>
 

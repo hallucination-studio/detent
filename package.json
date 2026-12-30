@@ -31,7 +31,6 @@
   "dependencies": {
     "@deepseek-ai/cordis": "4.2.1",
     "@deepseek-ai/dsh": "0.3.0-rc.4",
-    "@deepseek-ai/dsh-agent": "0.3.0-rc.4",
     "@deepseek-ai/dsh-base": "0.3.0-rc.4",
     "@deepseek-ai/dsh-llm": "0.3.0-rc.4",
     "@deepseek-ai/dsh-mcp-manager": "0.3.0-rc.4",
@@ -42,7 +41,6 @@
     "@deepseek-ai/dsh-session-projection": "0.3.0-rc.4",
     "@deepseek-ai/dsh-system-prompt": "0.3.0-rc.4",
     "@deepseek-ai/dsh-tool-session-query": "0.3.0-rc.4",
-    "@deepseek-ai/dsh-tools": "0.3.0-rc.4",
     "mysql2": "3.26.6",
     "yaml": "2.9.1",
     "zod": "4.6.7"

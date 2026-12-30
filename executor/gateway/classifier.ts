@@ -43,17 +43,6 @@ export function isRead(request: GatewayActionRequest): boolean {
     (request.carrier !== 'cli' || !Object.keys(request.env ?? {}).length);
 }
 
-function isStrictRead(request: GatewayActionRequest): boolean {
-  switch (request.carrier) {
-    case 'plan': return false;
-    case 'http': return (request.method === 'GET' || request.method === 'HEAD') && request.readOnly !== false;
-    case 'git': return request.action === 'api_get';
-    case 'sql': return true;
-    case 'ssh': return request.readOnly === true && request.stdin === undefined;
-    case 'cli': return request.readOnly === true && request.stdin === undefined && !Object.keys(request.env ?? {}).length;
-  }
-}
-
 export function classifyRequest({ service, request: r, owner, hub, hubRepoIds, repoAliases, meta = {} }: {
   service: ResolvedService; request: GatewayActionRequest; owner: Partition; hub?: HubSnapshot;
   hubRepoIds?: HubRepoIds; repoAliases?: RepoAliases; meta?: GatewayCallMeta;

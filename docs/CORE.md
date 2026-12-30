@@ -6,71 +6,57 @@
 
 ```mermaid
 flowchart LR
-  H["人或事件"] --> C["channels · 身份与受众"]
+  H["人（GitLab / CLI）"] --> C["channels · 身份与受众"]
   C --> D["原版 DSH · 私人可写 Lab"]
   U["受保护的 hub"] -->|只读快照| D
   D -->|detent CLI · 会话令牌| G["Ratchet Gateway"]
-  G -->|从冻结记录生成批准卡| C
-  C -->|可核实的决定| G
+  G -->|冻结提案| C
+  C -->|签名审批串 · 同意/拒绝| G
   U -->|已核准的治理修订| G
   G --> K["宿主 Keyring"]
   K -->|选用受限身份| T["真实目标"]
   G <--> B["clearinghouse · 被动账本"]
   S["独立止血"] -->|只能收紧| G
   G -->|ExecutionReceipt| C
-  C -->|APPROVAL_SETTLED| D
+  C -->|回执与续跑| D
 ```
 
-[共享契约](../executor/contracts.ts)定义进程间交接的事实。通道从来源核实身份，按 `Partition` 绑定通道、权限域、项目、主题、讨论串、发言人、受众与内部属性。每次读取、唤醒和出站都要重新核实。权限收窄时，旧日志、记忆和缓存不能扩大当前可见范围。
+[共享契约](../executor/contracts.ts)定义进程间交接的事实。通道（[GitLab](../channels/gitlab/index.ts)、[CLI](../channels/cli/index.ts)）从来源核实身份，按 `Partition` 绑定通道、权限域、项目、主题、讨论串、发言人、受众与内部属性。每次读取与出站都要重新核实。权限收窄时，旧日志、记忆和缓存不能扩大当前可见范围。
 
 ## 自举 hub
 
 零文件即可启动。宿主用 `DETENT_ROOT_OWNERS` 指定首批根负责人。`HubSnapshot` 用 `revision`、`isBootstrap`、`rootOwners`、`governance` 和 `fileCount` 描述现场。空仓没有可借用的自动授权。
 
-团队自由组织说明、脚本、测试与 `SKILL.md`。加载器拒绝符号链接、密钥和 `cordis.patch.yml`。根目录可放一份 [governance.yaml](GOVERNANCE_EXAMPLE.yaml)。`projects` 绑定仓库及项目和环境负责人，`wakeups` 选择何时唤醒，`autoApprove` 才能明确委托特定门禁。
+团队自由组织说明、脚本、测试与 `SKILL.md`。加载器拒绝符号链接、密钥和 `cordis.patch.yml`。根目录可放一份 [governance.yaml](GOVERNANCE_EXAMPLE.yaml)。`projects` 绑定仓库及项目和环境负责人，`autoApprove` 可明确委托特定门禁。
 
-DSH 从上下文 `hub.path` 指向的只读副本取材，在私人副本修改，通过 MR 送审。`HubRevisionManager` 依据已生效的负责人核验合入 MR 的审批记录。没有 GitLab 审批源或显式选择 `git-signature` 时，使用宿主信任的 SSH 或 GPG 签名，要求独立签署的合并父提交或对同一提交的标签会签。待审文件里的新增负责人不能批准自己的授权。核验失败时保留已核准的版本。
-
-IM 与 CLI 只为治理项目中可见的仓库准备快照。`org/repo` 使用首个 Git 服务，完整地址按协议、主机与端口匹配只读身份。其他来源与本地文件不附带令牌。宿主拉取后只向 Lab 提供快照。
+DSH 从上下文 `hub.path` 指向的只读副本取材，在私人副本修改，通过 MR 送审。`HubRevisionManager` 依据已生效的负责人核验合入 MR 的审批记录；没有 GitLab 审批源或显式选择 `git-signature` 时，使用宿主信任的 SSH 或 GPG 签名。核验失败时保留已核准的版本。
 
 ## 实验室和钥匙分开
 
-Colleague 只加载 `@deepseek-ai/dsh-base`，直接挂载 SDK 启动插件和 JSON-RPC 服务。模型用 `run_code` 组合原版 DSH 工具，在隔离 Lab 内用 Worktree 与子代理分工，用 Goal 跟进多轮验证，用内存 FTS5 索引检索当前分区的会话。进程内 Lab 直接接收原生用户问题，Zone 2 在复核会话租约后通过 `runtime/user-question` 转交。交互式 CLI 可回答普通问题，其他通道未配置回答者时取消提问。
+Colleague 只加载 `@deepseek-ai/dsh-base` 与 `colleague/soul.ts`、`colleague/engineering/context.ts` 两个薄插件。模型通过原版 DSH 的原生工具和 Shell 调用 `detent` CLI（`detent http|git|ssh|sql|cli`、`detent services`、`detent schema`、`detent status`、`detent cancel`），在隔离 Lab 内使用 Worktree、子代理、Goal 和会话检索。
 
-[同事](COLLEAGUE.md)使用上游 DSH 自带的文件、Shell、子代理、技能、压缩和会话恢复能力。Linux 和 macOS 统一使用原版 DSH 的 `workspace-write` 和 `approval: never`。将 DSH 配置、历史、hub、仓库快照、CLI 和插件放在工具可写路径及系统临时目录之外。Shell 清除模型会话变量及守护进程内部路径变量，脚本调用 `detent` 经会话专属的回环中继访问网关。
+Linux 和 macOS 统一使用原版 DSH 的 `workspace-write` 和 `approval: never`，仅拒绝沙箱提权参数（`sandboxPermissions` / `sandbox_permissions`），不再维护工具名白名单。将 DSH 配置、历史、hub、仓库快照、CLI 和插件放在工具可写路径及系统临时目录之外。Shell 清除模型会话变量及守护进程内部路径变量，脚本调用 `detent` 经会话专属的 Unix 套接字/回环中继访问网关。
 
-工作节点的文件读取、网络和回环开放。部署方须隔离其他租户的数据、生产凭据、模型密钥和宿主控制接口。每个案件独立排队，最多保留一个可复用的 Room 和 Lab。网关令牌固定绑定身份与会话。发言人、会话或治理版本变化，写租约代次不连续，或 Lab 到期时，关闭旧 Lab。启动时按权限生成只读的 `../repos/<alias>` 快照。DSH 自行管理工作区内的文件、Git 副本和 worktree。
+工作节点的文件读取、网络和回环开放。部署方须隔离其他租户的数据、生产凭据、模型密钥和宿主控制接口。每个分区在 `channels/colleague.ts` 内串行排队，最多保留一个可复用的 Room 和 Lab。发言人、会话或治理版本变化或 Lab 到期时关闭旧 Lab。启动时按权限生成只读的 `../repos/<alias>` 快照。
 
-开启 `DETENT_SHARED_THREAD_SESSIONS` 后，只在同一通道、权限域、项目、主题、讨论串、受众和内部属性内交接脱敏的原生会话历史。Webhook 和定时任务不参与共享。关闭共享时使用个人记忆分区。各案件有独立的会话 ID、写租约、方案锁和审批记录。
+L1 Keyring 在宿主登记 `http`、`git`、`ssh`、`sql`、`cli` 五类服务，限定目的地和可用身份。公开给当前分区的 `ServiceSummary` 只描述能力。长期密钥和临时换取的目标凭据（例如 JumpServer KoKo 换票）都留在可信端，输出与回执统一脱敏。
 
-L1 Keyring 在宿主登记 `http`、`git`、`ssh`、`sql`、`cli` 五类服务，限定目的地和可用身份。公开给当前分区的 `ServiceSummary` 只描述能力。长期密钥和临时换取的目标凭据都留在可信端。
+## 棘轮网关与最简审批
 
-## 棘轮网关
-
-[执行端](EXECUTOR.md)依据服务、会话、请求、目标范围与生效治理独立分类。调用方填写的 `readOnly`、提示词和工具说明都不能授予权限。
+[执行端](EXECUTOR.md)依据服务、会话、请求、目标范围与生效治理独立分类，不再使用命令白/黑名单、正则过滤器或短码审批：
 
 | 档位 | 网关返回 | 下一步 |
 | --- | --- | --- |
-| `AUTO` | `executed` | 在已有权限内执行，按 `observedAt`、`taintLevel` 与裁剪情况判断证据能否使用。 |
-| `GATED` | `gated` | 冻结 `ActionProposal`。核实人类决定或匹配的显式委托，取得一次性授权后执行。 |
-| `DENY` | `denied` | 拒绝并给出可公开的原因。不得换一个载体绕过拒绝。 |
+| `AUTO` | `executed` | 读操作（HTTP `GET`/`HEAD`、Git `api_get`/`open_mr`/`update_mr`、SQL 查询、`access: read` 的 SSH/CLI）立即执行。 |
+| `GATED` | `gated` | 冻结 `ActionProposal`。在原讨论串发布签名审批卡，等待人类回复「同意」或「拒绝」（支持常用同义词及拒绝原因）。 |
+| `DENY` | `denied` | 仅在缺身份、越权、受众不符或请求畸形时拒绝。 |
 
-原生规划态通过 `/plan` 或 `enter_plan_mode` 开启。可写 Lab 里的脚本能直接调用会话网关，单靠原生工具的只读检查无法限制这些请求。因此 Zone 1 同时在会话套接字阻断非只读的外部操作。原生 `exit_plan_mode` 的方案沿用 `GATED` 提案、人工审批与清算回执。批准方案只锁定实施范围与步骤。当前只读状态、待审编号和已批编号保存在原有案件预算中。新方案取代旧方案后，旧回执不能解除新锁。缺少预算记录时，原生会话历史只能恢复只读限制。恢复时按 DSH 文件名规则选择本会话的最新代，分块读取。历史损坏、单行超过 4 MiB 或累计超过 32 MiB 时保持只读。
+原生规划态通过 `/plan` 或 `enter_plan_mode` 开启。恢复时按 DSH 文件名规则（`@deepseek-ai/dsh-session-format`）选择本会话最新代分块读取；损坏或超限时保持只读。
 
-审批回复先按权限域、项目、主题、受众和内部属性查找已绑定的待审提案。GitLab 选择审批卡时复用本次查询得到的冻结提案与讨论串。时间线回复只匹配唯一提案。投票前重新核对讨论串、卡片签名、回复原文和成员身份。Watch 携带的 `approvedPlanId` 仅供关联，不能授权写入。
+GitLab 审批通过 `MysqlWebhookInbox` 可靠投递。讨论串根消息带 HMAC 签名（含 `proposalId` 和 `turnRef`），无需短码。人类回复只需 `note.id > thread.root`（不依赖时钟同步，允许修改错字），经 `humanMember` 与受众复核后调用 `authorizeVote` 与 `commit` 兑现一次性授权，随后在原讨论串发送回执并让 DSH 基于真实回执继续核实原任务。
 
-可信端用同一份冻结请求生成卡片和执行输入。发送前复核基线、授权、期限与止血状态。[清算账本](../clearinghouse/src/)按稳定效果标识记录预算、围栏和尝试。账本提交不明则停止发送。请求可能已经发出时，只读查证原尝试。重启和恢复会话不能产生第二次执行权。
+SSH 与 CLI 始终返回真实 `exitCode`（超时/信号终止为 `-1` + `timedOut`）与脱敏输出，不在非零退出时卡死在 `unknown`。发送边界确实不明时才保留 `unknown`，只读查证、禁止重发。
 
-## 唤醒与交付
-
-GitLab、IM、CLI、通用 Webhook 和调度器只负责接收、验证、分发和回复。治理事件可以唤起新任务。等待流水线、MR、HTTP 状态或时间时，`detent_watch` 默认只检查一次。已达终态就返回结果，否则将未完成项登记到 `RelayStore`，返回 `{ watchId }`，本轮结束后异步唤醒原会话。仅在没有待发审批卡时，显式的 `waitSeconds` 才允许在本轮轮询，最多 15 秒且不超过最早的目标期限。人工审批结算后，`APPROVAL_SETTLED` 携真实 `ExecutionReceipt` 回到原任务。等待、唤醒和超时都不等于授权。
-
-通用 Webhook 的事件数据携带脱敏正文，超过 8192 字节时省略正文并标记 `bodyTruncated`。回调触发 Watch 复查。结算结果未知或部分完成时，默认至少保留六小时只读查证窗口，原批准期限保持不变。
-
-定时任务按权限域、项目、规则与时段统一领取。GitLab 负责静默任务及 Issue 和 MR 目标，IM 负责线程目标。只运行 IM 时可设置 `DETENT_IM_RUN_SILENT_SCHEDULES=true` 接收静默任务。
-
-例如发布请求被确认后，先核对目标版本，再重跑用户遇到问题的请求。若新版本已上线但原请求仍失败，就分别报告执行结果与业务故障。发送回复前重新核实目的地受众，按[交互规范](DESIGN_SYSTEM.md)分开呈现可信事实和判断。
-
-`http_poll` 可带 `query` 和 `headers`，由网关按普通 GET 校验。参数不同的等待项分别登记。唤醒规则可通过 `notifyTarget` 选择一个 Issue、MR 或 IM 线程，见[治理示例](GOVERNANCE_EXAMPLE.yaml)。没有审批请求时才向指定目标发送常规答复，未指定则静默。审批后的核实答复只回已绑定的审批串。工作分支的 CI 失败唤醒保留原 Webhook 案件和修复预算。CI 自修复首次受阻时，仅向唯一匹配的开放 MR 报告实际原因、已计次数、上限和脱敏摘要。
+[清算账本](../clearinghouse/src/)被动记录授权、预留、尝试、回执和检查点。[独立止血](../effects/src/kill-switch-server.ts)保护只能收紧。
 
 [设计准则](../design.md) · [启动与配置](../README.md) · [冻结内核盲测](ROADMAP.md)

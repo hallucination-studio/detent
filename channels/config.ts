@@ -1,16 +1,12 @@
-import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, relative, sep } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { parse } from 'yaml';
 import { z } from 'zod';
 import { isPermittedServiceOrigin } from '../gitlab/src/index.ts';
 import { COMMIT_SHA_RE, EMPTY_REPO_REVISION, hubGovernanceSchema, keyringConfigSchema, maxClassification, visible,
   type GatewayService, type HubGovernance, type HubSnapshot } from '../executor/contracts.ts';
-import type { LabHistorySync, LabConfig } from '../executor/lab/workspace.ts';
+import type { LabConfig } from '../executor/lab/workspace.ts';
 import { createRemoteGatewayClient } from './executor.ts';
-
-function controlDatabase(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  return env.DETENT_CONTROL_MYSQL_DATABASE?.trim() || env.MYSQL_DATABASE?.trim() || undefined;
-}
 
 function dataRoot(env: NodeJS.ProcessEnv = process.env): string {
   return env.BOT_DATA_ROOT?.trim() || '.cache/detent-runtime';

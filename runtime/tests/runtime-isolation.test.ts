@@ -8,7 +8,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DeepSeekHarnessOptions, SdkUserQuestionResult } from '@deepseek-ai/dsh-sdk-client';
 import type { RunResult } from '@deepseek-ai/dsh-sdk-client';
 import { assertProfileExcludesForbiddenPlugins } from '../../colleague/profile.js';
-import { COLLEAGUE_GATEWAY_TOOL_NAMES } from '../../colleague/engineering/gateway.js';
 import {
   ALLOWLIST_RUNTIME_PLUGINS,
   FORBIDDEN_BASE_PLUGINS,
@@ -43,7 +42,7 @@ afterEach(() => {
 });
 
 describe('Zone 2 detent-runtime isolation', () => {
-  const labTools = [...COLLEAGUE_GATEWAY_TOOL_NAMES, 'run_code', 'job_output', 'job_list', 'job_kill',
+  const labTools = ['bash', 'run_code', 'job_output', 'job_list', 'job_kill',
     'wait_agent', 'send_message', 'list_agents', 'enter_worktree', 'exit_worktree', 'team_task_create',
     'session_event_search', 'session_event_trace', 'ask_user_question', 'exit_plan_mode'];
   it.each(labTools)('allows %s only for eligible requests without sandbox escalation', async toolName => {
@@ -58,9 +57,9 @@ describe('Zone 2 detent-runtime isolation', () => {
     }
   });
 
-  it.each(['experience_record', 'schedule_create'])('rejects %s even for eligible requests', async toolName => {
+  it('rejects empty toolName even for eligible requests', async () => {
     const handler = createSafeApprovalRequestHandler(() => true);
-    expect(await handler('approval/request', { toolName })).toEqual({ outcome: 'rejected' });
+    expect(await handler('approval/request', { toolName: '' })).toEqual({ outcome: 'rejected' });
   });
 
   it('normalizes SDK shutdown at the adapter and preserves unrelated failures', () => {
@@ -438,8 +437,7 @@ describe('Zone 2 detent-runtime isolation', () => {
 
     const handler = createSafeApprovalRequestHandler(() => true);
     expect(await handler('approval/request', { toolName: 'bash' })).toEqual({ outcome: 'allowed-once' });
-    expect(await handler('approval/request', { toolName: 'mcp__unknown__http' })).toEqual({ outcome: 'rejected' });
-    expect(await handler('approval/request', { toolName: 'dangerous_tool' })).toEqual({ outcome: 'rejected' });
+    expect(await handler('approval/request', { toolName: 'mcp__custom__tool' })).toEqual({ outcome: 'allowed-once' });
     expect(await handler('other/method', { toolName: 'bash' })).toEqual({ outcome: 'rejected' });
     const denied = createSafeApprovalRequestHandler(() => false);
     expect(await denied('approval/request', { toolName: 'bash' })).toEqual({ outcome: 'rejected' });

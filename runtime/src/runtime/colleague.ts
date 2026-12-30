@@ -101,27 +101,13 @@ export function workspaceWritePatch(workspace: string, home: string, tmp: string
   ];
 }
 
-const LAB_ALLOWED_APPROVAL_TOOLS = new Set<string>([
-  'bash', 'read', 'write', 'edit', 'apply_patch', 'str_replace_editor',
-  'grep', 'glob', 'ls', 'rg',
-  'todo_write', 'skill', 'subagent', 'subagent_fork', 'subagent_wait', 'subagent_status',
-  'wait_agent', 'send_message', 'list_agents',
-  'team_task_create', 'team_task_list', 'team_task_get', 'team_task_update',
-  'enter_worktree', 'exit_worktree',
-  'ptc', 'workflow', 'run_code', 'job_output', 'job_list', 'job_kill',
-  'session_search', 'session_event_search', 'session_trace', 'session_event_trace', 'session_event_read',
-  'create_goal', 'get_goal', 'update_goal', 'disarm_goal',
-  'ask_user_question', 'enter_plan_mode', 'exit_plan_mode',
-  'detent_services', 'detent_http', 'detent_git', 'detent_ssh', 'detent_sql', 'detent_cli', 'detent_proposal', 'detent_watch',
-]);
-
 export function createSafeApprovalRequestHandler(
   eligible: () => boolean | Promise<boolean>,
 ): (method: string, args: Record<string, unknown>) => Promise<{ outcome: 'allowed-once' | 'rejected' }> {
   return async (method, args) => {
     const toolName = typeof args?.toolName === 'string' ? args.toolName : '';
     const input = args?.arguments;
-    if (method !== 'approval/request' || !LAB_ALLOWED_APPROVAL_TOOLS.has(toolName) ||
+    if (method !== 'approval/request' || !toolName ||
         args.sandboxPermissions !== undefined || args.sandbox_permissions !== undefined ||
         (typeof input === 'object' && input !== null && ('sandbox_permissions' in input || 'sandboxPermissions' in input))) {
       return { outcome: 'rejected' };

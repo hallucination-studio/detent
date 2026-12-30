@@ -38,11 +38,6 @@ function createDir(root: string, name: string) {
   return path;
 }
 
-export interface LabHistorySync {
-  load(sessionKey: string, historyDir: string): Promise<void>;
-  save(sessionKey: string, historyDir: string): Promise<void>;
-}
-
 interface RepoIdentity {
   readonly alias: string; readonly project: string; readonly role: string; readonly projectId: number | string;
 }
@@ -72,7 +67,6 @@ export interface LabConfig {
   memoryDir?: string;
   sharedThread?: boolean;
   onUserQuestion?: DeepSeekHarnessOptions['onUserQuestion'];
-  historySync?: LabHistorySync;
   sessionId?: string;
   maxSnapshots?: number;
   snapshotTimeoutMs?: number;
@@ -477,11 +471,6 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     const services = (config.serviceSummaries ?? []).filter(service => visible(service.level, identity.audience))
       .map(publicServiceSummary);
 
-    // Restore cross-pod stock DSH native history before launch/resumeSession and re-validate directory safety.
-    if (memory && config.historySync) {
-      await config.historySync.load(sessionKey, memory.history);
-      partition(config.memoryDir!);
-    }
     const history = shared && memory ? join(root, 'history') : memory?.history;
     if (shared && memory && history) {
       mkdirSync(history, { mode: 0o700 });
@@ -644,10 +633,9 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
               if (!await sessionStore.verifyLease(sessionKey, writerOwner, currentEpoch)) throw Error('STALE_SESSION_LEASE');
               checkAbort();
             };
-            if (memory && history && (shared || config.historySync)) {
+            if (memory && history && shared) {
               await verifyWriter();
-              if (shared) copyThreadSessions(history, memory.history, credentials);
-              await config.historySync?.save(sessionKey, memory.history);
+              copyThreadSessions(history, memory.history, credentials);
             }
             if (result) {
               const record = Buffer.from(JSON.stringify({ sessionId: sid, finishReason: result.finishReason,

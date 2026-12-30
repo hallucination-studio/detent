@@ -61,7 +61,7 @@ SSH 和 CLI 服务通过 `access`（`read` 或 `write`，默认 `write`）区分
 `executor/lab/workspace.ts` 为当前分区建立私人副本。Linux 和 macOS 使用原版 DSH 的 `workspace-write`，`approval: never` 拒绝提权。工具可写工作区、会话主目录和临时目录。DSH 守护进程独占配置目录 `dsh/` 和历史目录的写权限。上下文提供 `lab.workspace`、`lab.tmpDir` 与 `hub.path`。
 
 - 每个案件只复用自己的 Room 和单会话 Lab。启动时同步受权仓库，向 Lab 提供固定版本的只读快照 `../repos/<alias>`。DSH 自行创建和管理可写副本。
-- 记忆按个人或讨论串分区。共享讨论串只交接脱敏的原生会话日志。跨 Pod 保存时，先写入文件和清单，再用 `setCursor` 原子更新会话指针。恢复旧清单时跳过已停用的 `learning/` 条目。
+- 记忆按个人或讨论串分区。共享讨论串只交接脱敏的原生会话日志。
 - 优先使用 `labsDir` 或 `DETENT_LABS_DIR`。显式路径指向根目录、`/tmp` 或系统临时目录及其子目录时拒绝启动。默认在持久目录旁创建 `labs`，其中 `memory/.repo-mirrors` 与 `memory` 共用同一位置。缺少安全的持久路径时，依次尝试当前目录和用户主目录下的 `.cache/detent-labs`。
 - 启动前解析真实路径。配置、历史、hub、仓库快照、插件、上下文和 `bin/detent` 与任一可写根重叠时拒绝启动。Shell 环境清除 `DSH_HOME`、`DETENT_HISTORY_DIR` 和 `DETENT_ROOM_STORAGE`。
 - 预检配置启用 `isolation` 时，macOS 实际执行 Seatbelt 探针，Linux 先测试 Bubblewrap，再尝试 Landlock。探测有超时限制，无法执行沙箱时预检失败。
@@ -89,15 +89,13 @@ SSH 和 CLI 服务通过 `access`（`read` 或 `write`，默认 `write`）区分
 - **DENY** 返回 `reason`，目标零写入。缺少可信身份、越权或无法满足保护条件时停止。
 - **GATED** 生成 `ActionProposal`，冻结 `frozenRequest`、`requestDigest`、`policyDigest`、`effectId`、`resourceScope`、`protectionEpoch`、审批资格与期限。`executor/cards.ts` 从可信记录直接展示目标、变化、风险、未知和退路。
 
-SSH 和 CLI 的 `--read-only` 仅接受符合自动读取条件的命令。原本需要审批的命令会返回 `READ_ONLY_NOT_PERMITTED`。确需变更时，按实际意图提交审批。
+SSH 和 CLI 的 `--read-only` 仅作为请求意图提示；真正是否只读由宿主 Keyring 的 `access` 字段决定。
 
 运行 `detent` 查看帮助，`detent schema git push_files` 可只查看指定动作的参数。用 `--project NAME` 指定 `context.json` 中 `hub.projects` 的治理项目名。仓库编号或路径仅在唯一匹配可见项目时转换为项目名。门禁返回后核对项目、环境、资源范围和审批人数。`awaitingTurnExit: true` 表示本轮结束后才会发布审批卡。独立提案可同轮提交，随后结束本轮，不要在本轮等待或轮询。
 
-`detent_watch` 默认执行一次现场检查。终态直接返回，其余条件交给 `RelayStore`，单项返回 `{ watchId }`。调用方应结束本轮，等待异步唤醒。`waitSeconds` 接受 0 到 120 的整数，默认 0。本轮轮询最多 15 秒，以最早的目标期限为限。有待发审批卡时只做首次检查。
+`detent status` 列出当前房间跟踪的可见提案。`detent status D-XXXXXXXX` 查询本会话可见提案的回执。尚无回执时返回 `waiting` 或当前房间内的 `canceled`，并附项目、环境与资源范围。若误触门禁，立即执行 `detent cancel D-XXXXXXXX`，确认撤回后再更正。只能撤回本轮尚未绑定、投票或结算的待送审提案。
 
-`detent status` 列出当前房间跟踪的可见提案。`detent status D-XXXXXXXX` 查询本会话可见提案的回执。开启共享讨论串时，同会话、同权限域、同项目、同主题、同讨论串且受众和内部属性相同的成员可以查看，只有原发言人可以撤回。尚无回执时返回 `waiting` 或当前房间内的 `canceled`，并附项目、环境与资源范围。若误触门禁，立即执行 `detent cancel D-XXXXXXXX`，确认撤回后再更正。只能撤回本轮尚未绑定、投票或结算的待送审提案。撤回只从本轮送审列表移除该编号，保留冻结记录。审批唤醒带回项目和环境，请按已确认的提案编号回读现场。
-
-内置 `carrier: plan` 固定使用保留服务名 `plan`，无需 Keyring 配置。网关冻结最多 65536 个 UTF-8 字节的方案，批准卡分段展示脱敏全文。人工批准通过原有围栏、发送标记与清算流程生成回执，不调用外部服务，也不刷新变更时间。Lab 可以向 `POST /v1/plan-mode` 提交 `{"active":true}` 收紧权限，请求解除只读限制会收到 403。未配置会话锁时返回 501。配置了网关的 Lab 必须先确认锁定成功，才会开启原生规划态。
+内置 `carrier: plan` 固定使用保留服务名 `plan`，无需 Keyring 配置。网关冻结最多 65536 个 UTF-8 字节的方案，批准卡分段展示脱敏全文。人工批准通过原有围栏、发送标记与清算流程生成回执，不调用外部服务，也不刷新变更时间。
 
 `meta.precheck` 和 `meta.reconcile` 仅用于门禁请求，方案与 AUTO 请求不接受这两个字段。每次回读须显式指定可见的 `serviceId`、匹配的 `carrier`（HTTP 或 Git）和 `path`，不跟随重定向。预检核对 JSON 全文或 `jsonPointer` 指向的值，可指定 `expectedValue` 和 `expectedEtag`。查证时 `matchPointer` 与 `matchValue` 必须成对，可单独判定成功。否则须给出互不重叠的 `successValues` 或 `failureValues`，与 `statusPointer` 指向的值或整个响应比较。
 
@@ -109,9 +107,9 @@ SSH 和 CLI 的 `--read-only` 仅接受符合自动读取条件的命令。原�
 
 ## 谁能让请求生效
 
-`DETENT_AUTHORITY_MODE=auto` 按提案所属通道核验，允许同时启用 GitLab、IM 与显式开启的本机 CLI。无人值守提案优先使用绑定的 GitLab 审批位置，IM 串使用已配置的 IM 签名验证。未配置对应身份时拒绝授权。固定单一来源可指定 `gitlab`、`im` 或 `cli`。
+`DETENT_AUTHORITY_MODE=auto` 按提案所属通道核验，允许同时启用 GitLab 与显式开启的本机 CLI。固定单一来源可指定 `gitlab` 或 `cli`。
 
-1. **人类决定。** 可信通道把提案绑定到原讨论串与根消息。执行端独立核实决定来源、审批人强身份和受众，对照 `eligibleApprovers` 与 `minApprovers` 去重记票。`authorizeVote` 达到票数才签发 `grantId`。短码只定位提案。达到票数前，可信通道核验拒绝者后调用 `rejectVote`（也可通过经执行端认证的 `POST /proposals/:id/reject` 提交 `{"approver":"…"}`）。拒绝与授权共用投票锁，拒绝后人类和策略均无法授权。
+1. **人类决定。** 可信通道把提案绑定到原讨论串与根消息（HMAC 签名内含 `proposalId` 和 `turnRef`，无需短码）。执行端独立核实决定来源、审批人强身份和受众，对照 `eligibleApprovers` 与 `minApprovers` 去重记票。`authorizeVote` 达到票数才签发 `grantId`。达到票数前，可信通道核验拒绝者后调用 `rejectVote`（也可通过经执行端认证的 `POST /proposals/:id/reject` 提交 `{"approver":"…"}`）。拒绝与授权共用投票锁，拒绝后人类和策略均无法授权。
 2. **显式委托。** 仅对生效 `governance.yaml` 中明确的 `autoApprove` 规则调用 `authorizeByPolicy`。例如 `gitlab_mr_merge` 约束项目、仓库、源分支、目标分支、流水线、必需作业和允许路径。独立核对实际 SHA、冲突与检查结果。`http_rule` 限定服务、方法与路径前缀，默认要求预检。工作分支原有 `AUTO` 分类优先。自动授权仍在 `GATED` 内，授权和发送前分别实时复核规则。默认由网关在本次调用中完成授权和执行，直接返回 `autoApproved: true` 和 `receipt`。需要人工批准的提案在本轮结束后直接生成批准卡。
 3. **执行一次。** `commit(id, grantId)` 只接收冻结记录引用与一次性授权。复核摘要、期限、基线、预算、围栏和止血代次。先持久化发送边界，确认后才允许发出请求。模型、Lab 脚本、复制的卡片和历史会话都不能代投票或直接消费授权。
 
@@ -130,4 +128,4 @@ SSH 和 CLI 的 `--read-only` 仅接受符合自动读取条件的命令。原�
 
 控制、清算和止血各使用一份初始 SQL，见[启动与迁移](../README.md)。[账本](../clearinghouse/src/)被动记录授权、预留、尝试、回执和检查点。它不主动访问目标。[止血服务](../effects/src/kill-switch-server.ts)独立接受签名缩权请求，写入口必须执行保护。账本不可用或提交不明时停止写入。
 
-审批结算后，通道把真实回执放进 `APPROVAL_SETTLED` 唤醒。重新核实身份和受众后，由[同事](COLLEAGUE.md)读回版本、运行状态与原问题样本。执行确认和业务恢复分别报告。
+审批结算后，通道在原讨论串发布回执并把真实回执交给[同事](COLLEAGUE.md)续跑核实版本、运行状态与原问题样本。执行确认和业务恢复分别报告。

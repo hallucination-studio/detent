@@ -84,8 +84,8 @@ export function webhook(s: Settings & { brain: Colleague; cardKey: string }) {
     let input: string;
     if (decision.kind === 'reject') {
       const who = await gitlabAuthority(s, 'reject')(c, thread, raw);
-      await gateway.rejectVote(id, who);
-      input = '审批人拒绝了 ' + id + '，请勿重新提交。';
+      await gateway.rejectVote(id, who, decision.reason);
+      input = '审批人拒绝了 ' + id + (decision.reason ? '（原因：' + decision.reason + '）' : '') + '，请勿重新提交。';
     } else {
       const vote = await gateway.authorizeVote(id, raw);
       if (!vote.ready) return;

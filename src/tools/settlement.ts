@@ -1,3 +1,5 @@
+import {readFile} from 'node:fs/promises'
+import {createPool,type Pool} from 'mysql2/promise'
 import {z} from 'zod'
 import {ensure,label,parse,same,type Binding,type Invocation} from './scope.js'
 

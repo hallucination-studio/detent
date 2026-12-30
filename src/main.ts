@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { hookSecretsSchema, loadConfig, type Config, type Enrollment } from './config.js'
+import { hookSecretsSchema, loadConfig, type Config, type Enrollment, type Mode } from './config.js'
 import { envelopeSchema, shaSchema, type Envelope, type WakeDecision } from './contracts/domain.js'
 import { check, SafeError, safeError } from './contracts/errors.js'
 import { connectStore, type Store } from './db/index.js'
@@ -12,10 +12,10 @@ import { createGitLabAdapter, type GitLabIngressDeps } from './ingress/gitlab.js
 import { createImAdapter, type ImDeps } from './ingress/im.js'
 import { createIngressServer, type Admission } from './ingress/server.js'
 import { GitLabClient, LocalScrubbedRunner, type Action, type Binding, type MutationServices, type ToolDeps, type ToolScope, type WorkspaceRunner } from './tools/index.js'
-import type { Inventory } from './tools/prometheus.js'
-import type { RecipeServices } from './tools/recipe.js'
-import { same } from './tools/scope.js'
-import type { AuditSource } from './tools/settlement.js'
+import { createEnvInventory, type Inventory } from './tools/prometheus.js'
+import type { RecipeServices, ReviewedRecipe } from './tools/recipe.js'
+import { same, ToolError } from './tools/scope.js'
+import { createEnvAuditSource, type AuditSource } from './tools/settlement.js'
 
 export function report(error:unknown) {
   console.error(JSON.stringify(safeError(error)))

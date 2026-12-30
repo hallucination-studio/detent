@@ -9,6 +9,7 @@ import SessionPersistence, {
   type SessionPersistenceCreateOptions, type SessionHandle, type SessionAccess,
 } from '@deepseek-ai/dsh-session-persistence'
 import type { SafeJSON } from '../contracts/domain.js'
+import { StoreError, type HistoryHandle, type Store } from '../db/index.js'
 
 // One repository bound by trusted code to one lease and one session. acquire,
 // append and release must compare the handle token inside the DB transaction.
@@ -22,8 +23,70 @@ export interface History {
   check(token: string): Promise<void>
   release(token: string): Promise<void>
 }
+
+// Each DSH token refers to exactly one DB handle. The handle has its own
+// writer UUID, checked under the route + session locks on every write/flush.
+export function bindHistory(scope: ReturnType<Store['history']['scoped']>, id: string, parent?: string): History {
+  const writers = new Map<string,HistoryHandle>()
+  function writer(token: string) {
+    const handle = writers.get(token)
+    if (!handle) throw new StoreError('ownership_lost')
+    return handle
+  }
+  return {
+    id, parent,
+    async stat() {
+      try {
+        const {header,eventCount} = await scope.stat(id)
+        return {header,count:eventCount}
+      } catch (error) {
+        if (error instanceof StoreError && error.code === 'not_found') return undefined
+        throw error
+      }
+    },
+    async acquire(token, create) {
+      const handle = create === undefined
+        ? await scope.open(id,'write')
+        : await scope.create(create,{parentId:parent})
+      writers.set(token,handle)
+    },
+    async read(offset,length) {
+      const reader = await scope.open(id,'read')
+      try { return await reader.read(offset,offset+length) }
+      finally { await reader.close() }
+    },
+    async append(token,offset,events) {
+      if (events.length && (events[0] as {seq?:number})?.seq !== offset) throw new StoreError('invalid_sequence')
+      await writer(token).append(events)
+    },
+    check: token => writer(token).flush(),
+    async release(token) {
+      const handle = writer(token)
+      writers.delete(token)
+      await handle.close()
+    },
+  }
+}
 type Options = { signal?: AbortSignal }
 const lost = (id: SessionId) => new SessionOwnershipLostError(id)
+
+// Provider failures may include raw transport diagnostics. Keep the structured
+// failure boundary without copying those strings into the resumed transcript.
+function safeEvent(event: SessionEvent): SessionEvent {
+  const failure = { code:'UNAVAILABLE', message:'UNAVAILABLE' }
+  if (event.type === 'turn/end' && event.data.reason.kind === 'error') {
+    return {...event, data:{turn:event.data.turn,reason:{kind:'error',error:failure}}}
+  }
+  if (event.type === 'assistant/attempt' || event.type === 'assistant/message') {
+    const stream = event.data.stream.map(record => {
+      if (record.type !== 'chunk' || record.chunk.type !== 'finish' || record.chunk.reason.kind !== 'error') return record
+      return {...record,chunk:{type:'finish' as const,reason:{kind:'error' as const,failure}}}
+    })
+    if (event.type === 'assistant/attempt') return {...event,data:{...event.data,stream}}
+    return {...event,data:{...event.data,stream}}
+  }
+  return event
+}
 
 export class MysqlPersistence extends SessionPersistence {
   private failed = false
@@ -37,7 +100,7 @@ export class MysqlPersistence extends SessionPersistence {
       if (session.id !== history.id) return
       const writer = [...this.handles].find(h => h.access === 'write')
       if (!writer) { this.failed = true; return }
-      void writer.append([event]).catch(() => { this.failed = true })
+      void writer.append([safeEvent(event)]).catch(() => { this.failed = true })
     })
     ctx.on('session/flush', session => {
       if (session.id !== history.id) throw Error('NOT_BOUND')

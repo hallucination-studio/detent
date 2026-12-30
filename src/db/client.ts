@@ -54,14 +54,14 @@ export type Transaction = <T>(work:(sql:Sql)=>Promise<T>)=>Promise<T>
 export function database(config:DbConfig) {
   const {host,port,user,password,database,connectionLimit=10,ssl,socketPath}=config
   const pool=createPool({host,port,user,password,database,connectionLimit,ssl,socketPath,
-    timezone:'Z',dateStrings:true,bigNumberStrings:true,supportBigNumbers:true,jsonStrings:true,
+    connectTimeout:5000,timezone:'Z',dateStrings:true,bigNumberStrings:true,supportBigNumbers:true,jsonStrings:true,
     flags:['-FOUND_ROWS'],charset:'utf8mb4',queueLimit:256,multipleStatements:false})
   const tx:Transaction=async work=>{
     const c=await pool.getConnection().catch(()=>{throw new StoreError('db_unavailable')})
     const args=(p:Params)=>p.map(x=>typeof x==='bigint'?String(x):x)
     let committing=false
     try {
-      await c.query("SET SESSION time_zone = '+00:00'")
+      await c.query("SET SESSION time_zone = '+00:00', innodb_lock_wait_timeout = 5, lock_wait_timeout = 5")
       await c.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
       await c.beginTransaction()
       const value=await work({

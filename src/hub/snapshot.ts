@@ -9,9 +9,14 @@ import { check, SafeError } from '../contracts/errors.js'
 import { validatePolicy, type Policy } from './policy.js'
 
 const description = z.string().trim().min(1).max(1024)
+const label = z.string().regex(/^[A-Za-z0-9._:-]{1,64}$/)
 const skillMeta = z.strictObject({name:nameSchema,description})
-const recipeMeta = skillMeta.extend({whenToUse:description.optional(),phases:z.array(
-  z.strictObject({title:description,detail:description.optional()})).max(12).optional()})
+const recipeMeta = skillMeta.extend({
+  whenToUse:description.optional(),
+  phases:z.array(z.strictObject({title:description,detail:description.optional()})).max(12).optional(),
+  approvedArgs:z.record(label,z.array(label).min(1).max(12)).optional(),
+  requiredEvidence:z.array(label).min(1).max(12).optional(),
+})
 const names = z.array(nameSchema).max(128).refine(a=>new Set(a).size === a.length).default([])
 const projectSchema = z.strictObject({
   projectId:providerIdSchema, branches:z.array(refSchema).max(64).default([]),

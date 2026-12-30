@@ -30,9 +30,33 @@ export const enrollmentsSchema = z.array(enrollmentSchema).min(1).refine(bs =>
 const secretSchema = z.string().regex(/^[!-~]{16,256}$/)
 export const hookSecretsSchema = z.array(secretSchema).min(1).max(2).refine(unique)
 const file = z.string().regex(/^\/[^\0]+$/)
+const port = z.coerce.number().int().min(1).max(65535)
+export const modelOptionsSchema = z.strictObject({
+  provider: z.literal('deepseek-official').default('deepseek-official'),
+  model: z.enum(['deepseek-v4-pro','deepseek-flash']).default('deepseek-v4-pro'),
+  baseURL: z.literal('https://api.deepseek.com/anthropic').default('https://api.deepseek.com/anthropic'),
+  apiKeyEnv: z.string().regex(/^[A-Z][A-Z0-9_]{0,95}_API_KEY$/)
+    .refine(key => !/gitlab|mysql|prometheus|password|secret|token|hook/i.test(key)).default('DEEPSEEK_API_KEY'),
+})
+export interface ModelConfig {
+  provider?: string
+  model?: string
+  baseURL?: string
+  apiKeyEnv?: string
+}
 const envSchema = z.object({
   DETENT_ENROLLMENTS: z.string().min(1), DETENT_HOOK_SECRETS_FILE: file,
-  DETENT_GITLAB_TOKEN_FILE: file, DETENT_PORT: z.coerce.number().int().min(1).max(65535).default(8080),
+  DETENT_GITLAB_TOKEN_FILE: file, DETENT_PORT: port.default(8080),
+  DETENT_MYSQL_HOST: z.string().regex(/^[a-zA-Z0-9._:-]{1,253}$/).default('127.0.0.1'),
+  DETENT_MYSQL_PORT: port.default(3306),
+  DETENT_MYSQL_USER: z.string().regex(/^[a-zA-Z0-9_-]{1,32}$/).default('detent'),
+  DETENT_MYSQL_DATABASE: z.string().regex(/^[a-zA-Z0-9_]{1,64}$/).default('detent'),
+  DETENT_MYSQL_PASSWORD_FILE: file.optional(), DETENT_MYSQL_CA_FILE: file.optional(),
+  DETENT_MODEL_PROVIDER: modelOptionsSchema.shape.provider,
+  DETENT_MODEL: modelOptionsSchema.shape.model,
+  DETENT_MODEL_BASE_URL: modelOptionsSchema.shape.baseURL,
+  DETENT_MODEL_API_KEY_ENV: modelOptionsSchema.shape.apiKeyEnv,
+  DETENT_TLS_PROXY: z.enum(['0','1']).default('0'),
   DETENT_MODE: z.enum(['dev','production']).default('production'),
 })
 
@@ -41,11 +65,23 @@ export function loadConfig(env: NodeJS.ProcessEnv) {
   try {
     const vars = envSchema.parse(env)
     check(env.GITLAB_BOT_TOKEN === undefined && env.GITLAB_TOKEN === undefined, 'CONFIG_INVALID')
-    check(vars.DETENT_GITLAB_TOKEN_FILE !== vars.DETENT_HOOK_SECRETS_FILE, 'CONFIG_INVALID')
+    const paths = [vars.DETENT_GITLAB_TOKEN_FILE, vars.DETENT_HOOK_SECRETS_FILE,
+      vars.DETENT_MYSQL_PASSWORD_FILE, vars.DETENT_MYSQL_CA_FILE]
+    check(unique(paths.filter(p => p !== undefined)), 'CONFIG_INVALID')
+    const modelConfig: ModelConfig = {
+      provider:vars.DETENT_MODEL_PROVIDER, model:vars.DETENT_MODEL,
+      baseURL:vars.DETENT_MODEL_BASE_URL, apiKeyEnv:vars.DETENT_MODEL_API_KEY_ENV,
+    }
     return {
       enrollments: enrollmentsSchema.parse(JSON.parse(vars.DETENT_ENROLLMENTS)),
       hookSecretsFile: vars.DETENT_HOOK_SECRETS_FILE, gitlabTokenFile: vars.DETENT_GITLAB_TOKEN_FILE,
-      port: vars.DETENT_PORT, mode: vars.DETENT_MODE,
+      port: vars.DETENT_PORT, mode: vars.DETENT_MODE, modelConfig,
+      tlsProxy: vars.DETENT_TLS_PROXY === '1',
+      mysql: {
+        host:vars.DETENT_MYSQL_HOST, port:vars.DETENT_MYSQL_PORT,
+        database:vars.DETENT_MYSQL_DATABASE, user:vars.DETENT_MYSQL_USER,
+        passwordFile:vars.DETENT_MYSQL_PASSWORD_FILE, caFile:vars.DETENT_MYSQL_CA_FILE,
+      },
     }
   } catch { throw new SafeError('CONFIG_INVALID') }
 }

@@ -20,6 +20,65 @@ export interface AuditSource {
  incidents:ReadonlyMap<string,{synthetic:boolean}>
  execute(statement:string,parameters:(string|number)[]):Promise<[unknown,unknown]>
 }
+
+const auditIncidentsSchema=z.record(label,z.strictObject({synthetic:z.boolean()}))
+
+export type EnvAuditLookup=((binding:Binding)=>AuditSource|undefined)&{close():Promise<void>}
+
+/** Build a dedicated read-only MySQL AuditSource lookup from env vars when configured. */
+export async function createEnvAuditSource(
+ env:NodeJS.ProcessEnv,
+ mode:'dev'|'production',
+ enrollments:readonly Binding[],
+):Promise<EnvAuditLookup|undefined>{
+ const user=(env.DETENT_AUDIT_MYSQL_USER??(mode==='dev'?env.E2E_QUOTA_AUDIT_USER:undefined))?.trim()
+ if(!user)return undefined
+ const host=(env.DETENT_AUDIT_MYSQL_HOST??env.DETENT_MYSQL_HOST??'127.0.0.1').trim()
+ const portRaw=env.DETENT_AUDIT_MYSQL_PORT??env.DETENT_MYSQL_PORT??'3306'
+ const port=parse(z.coerce.number().int().min(1).max(65535),portRaw)
+ const database=(env.DETENT_AUDIT_MYSQL_DATABASE??'quota_billing').trim()
+ const passwordFile=env.DETENT_AUDIT_MYSQL_PASSWORD_FILE?.trim()
+ const caFile=env.DETENT_AUDIT_MYSQL_CA_FILE?.trim()
+ const local=['127.0.0.1','::1','localhost'].includes(host)
+ ensure(local||(mode==='production'&&Boolean(caFile)),'CONFIG_INVALID')
+ ensure(Boolean(passwordFile)||mode==='dev','CONFIG_INVALID')
+ const password=passwordFile
+  ?(await readFile(passwordFile,'utf8')).replace(/\r?\n$/,'')
+  :(mode==='dev'?(env.DETENT_AUDIT_MYSQL_PASSWORD??env.E2E_QUOTA_AUDIT_PASSWORD):undefined)
+ ensure(!passwordFile||(Boolean(password)&&!/[\r\n\0]/.test(password!)),'CONFIG_INVALID')
+ const ssl=caFile?{ca:await readFile(caFile,'utf8'),rejectUnauthorized:true,verifyIdentity:true}:undefined
+
+ const incidents=new Map<string,{synthetic:boolean}>()
+ const rawIncidents=env.DETENT_AUDIT_INCIDENTS?.trim()
+ if(rawIncidents){
+  const parsed=parse(auditIncidentsSchema,JSON.parse(rawIncidents))
+  for(const [id,meta] of Object.entries(parsed))incidents.set(id,meta)
+ }
+ if(mode==='dev'&&env.DETENT_E2E_QUOTA?.trim()){
+  const quota=parse(z.object({incident:label}),JSON.parse(env.DETENT_E2E_QUOTA))
+  if(!incidents.has(quota.incident))incidents.set(quota.incident,{synthetic:true})
+ }
+
+ const pool:Pool=createPool({host,port,user,password,database,ssl,connectionLimit:2,connectTimeout:5000})
+ const byProject=new Map<string,AuditSource>()
+ for(const enrollment of enrollments){
+  const binding:Binding={instance:enrollment.instance,project:enrollment.project,projectId:enrollment.projectId}
+  byProject.set(enrollment.project,{
+   binding,
+   incidents,
+   execute:(statement,parameters)=>{
+    ensure(statement===sql,'BAD_INPUT')
+    return pool.execute(statement,parameters)
+   },
+  })
+ }
+ const lookup=((target:Binding)=>{
+  const src=byProject.get(target.project)
+  return src&&same(src.binding,target)?src:undefined
+ }) as EnvAuditLookup
+ lookup.close=()=>pool.end()
+ return lookup
+}
 export async function settlementAudit(call:Invocation,source:AuditSource,args:z.infer<typeof auditInput>,now=Date.now){
  const {incident,window}=parse(auditInput,args)
  ensure(call.scope.classification==='restricted'&&same(call.target,source.binding))

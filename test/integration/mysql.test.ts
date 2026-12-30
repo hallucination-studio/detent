@@ -85,7 +85,7 @@ describe.skipIf(!host)('MySQL 8 disposable schema',()=>{
     expect(await a.lookupWake(batch)).toBe('missing')
     await expect(a.markDelivered(batch)).rejects.toThrow('missing_splice')
     const splice=(seq:number,inserted:SafeJSON[],removedCount:number)=>({
-      seq,time:seq,type:'agent/inbox/spliced',data:{target:'main',start:0,inserted,removedCount},
+      seq,time:seq,type:'agent/inbox/spliced',data:{target:'next-turn',start:0,inserted,removedCount},
     })
     await writer.append([splice(0,[message],0)])
     await writer.flush()

@@ -1,0 +1,21 @@
+validate:
+  script:
+    - test "$(cat requests/operation)" = health
+execute:
+  needs: [validate]
+  environment: maintenance
+  resource_group: maintenance
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_PIPELINE_SOURCE == "api"'
+      when: manual
+      allow_failure: false
+  script:
+    - |
+      set -eu
+      test "$(cat requests/operation)" = health
+      status=fail
+      if ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$JUMPSERVER_TARGET" 'systemctl is-active detent' >/dev/null; then status=pass; fi
+      printf '{"jobId":"%s","pipelineId":"%s","projectId":"%s","sha":"%s","ref":"main","status":"%s","observedAt":"%s"}\n' \
+        "$CI_JOB_ID" "$CI_PIPELINE_ID" "$CI_PROJECT_ID" "$CI_COMMIT_SHA" "$status" "$(date -u +%FT%TZ)" > evidence.json
+  artifacts:
+    paths: [evidence.json]

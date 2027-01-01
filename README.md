@@ -1,59 +1,97 @@
-# Detent v1
+# Detent
 
-Detent persists normalized collaboration events in MySQL 8, routes them through a protected Hub policy, and delivers each thread's work to a fenced DSH session. GitLab owns production changes and approvals. A Hub skill or workflow is guidance, not permission. See [DESIGN.md](DESIGN.md) for the routing, delivery, and trust contracts.
+Detent is a minimal `hub`-driven **GitLab + DSH (`@deepseek-ai/dsh*` `0.4.0-rc.2`)** multi-agent execution framework. The Pod runtime (`src/`, ~1,488 LOC across 20 files) mounts `@deepseek-ai/dsh-host-webserver`, `@deepseek-ai/dsh-im` (with a thin multi-project GitLab Satori `Adapter`), and 4-table MySQL 8 `storageDomain` + `sessionPersistence`, while **all Agents, wildcard webhook subscriptions, prompts, and `SKILL.md`s live inside the protected `hub` repository**. See [DESIGN.md](DESIGN.md) for the full architecture and runtime guarantees.
 
 ## Build and verify locally
 
-Use Node `^24.22.3` or `>=26.13.1` and install the pinned dependencies with `npm ci`.
+Use Node `^24.22.3` or `>=26.13.1` and install pinned dependencies with `npm ci`.
 
 ```sh
 npm run check
 ```
 
-This typechecks, builds the service and CLI, and runs the tests. Unit tests use fixtures and fakes. The MySQL tests skip unless `TEST_MYSQL_HOST` is set. To run them, point `TEST_MYSQL_HOST` (and optionally `TEST_MYSQL_PORT`, `TEST_MYSQL_USER`, and `TEST_MYSQL_PASSWORD_FILE`) at a **disposable MySQL 8** server. The test account needs to create and drop test databases. Never point the suite at production.
+This typechecks (`src`, `e2e`, `test`), builds the service and CLI, and runs the test suite. Point `TEST_MYSQL_HOST` (and optional `TEST_MYSQL_PORT`, `TEST_MYSQL_USER`, `TEST_MYSQL_PASSWORD_FILE`) at a disposable **MySQL 8** server to run the full live MySQL 8 integration and SOP suites:
 
-## Run the service
-
-Configure `DETENT_ENROLLMENTS` with a JSON array of trusted enrollments, for example:
-
-```json
-[{
-  "installationId": "sandbox",
-  "instance": "https://git.example.invalid",
-  "project": "example",
-  "projectId": "17",
-  "botId": "3",
-  "hubProjectId": "1",
-  "protectedRef": "main",
-  "retryHeader": "idempotency-key"
-}]
+```sh
+TEST_MYSQL_HOST=127.0.0.1 TEST_MYSQL_PORT=32771 TEST_MYSQL_USER=root npm run check
 ```
 
-Replace the example origin and IDs for an enrolled sandbox. Configure GitLab to deliver enrolled hooks to `/hooks/gitlab/<installationId>`. The listener binds to `127.0.0.1` on `DETENT_PORT` (default `8080`). Production mode requires `DETENT_TLS_PROXY=1` and a trusted TLS-terminating proxy; do not expose the loopback backend directly. Startup migrates the database and refreshes the protected Hub before accepting requests. A valid empty Hub tree has no machine wake rules.
+## Run the Pod framework
 
-Use mounted files for credentials; configuration variables hold **paths**, not credential values:
+Pass credentials and webhook settings straight into the Pod (zero random token-derivation ceremony or per-project secret map files):
 
-- `DETENT_HOOK_SECRETS_FILE`: absolute path to a JSON object keyed by installation ID, with an array of one or two webhook secrets per installation.
-- `DETENT_GITLAB_TOKEN_FILE`: absolute path to a JSON object keyed by installation ID, with one scoped token per installation.
-- `DETENT_MYSQL_PASSWORD_FILE`: absolute path to the DB password file (required in production). `DETENT_MYSQL_CA_FILE` is required for remote production MySQL. Set `DETENT_MYSQL_HOST`, `DETENT_MYSQL_PORT`, `DETENT_MYSQL_USER`, and `DETENT_MYSQL_DATABASE` for the deployment.
+```sh
+export DETENT_GITLAB_ORIGIN=https://git.example.invalid
+export DETENT_HUB_PROJECT_ID=1
+export DETENT_HUB_REF=main
+export DETENT_TOKENS=/run/secrets/detent-tokens.json   # or inline JSON: '{"admin":"...","bot":"..."}'
+export DETENT_WEBHOOK_URL=https://detent.example.invalid/hooks/gitlab
+export DETENT_WEBHOOK_SECRET=your-fixed-webhook-secret
+export DETENT_MYSQL_HOST=127.0.0.1
+export DETENT_MYSQL_PASSWORD_FILE=/run/secrets/detent-mysql-password
+export DETENT_TLS_PROXY=1
+```
 
-The model route defaults to `deepseek-official`, `deepseek-v4-pro`, and the official Anthropic-compatible DeepSeek endpoint. `DETENT_MODEL` may select `deepseek-flash`; `DETENT_MODEL_API_KEY_ENV` names the adapter's credential reference (default `DEEPSEEK_API_KEY`). Supply credentials through trusted deployment plumbing; do not put credential values in shell commands, fixtures, or logs. Unsupported providers and endpoints are rejected.
+- **`DETENT_TOKENS`**: JSON object (or absolute path to a JSON file) mapping token names (such as `admin` and `bot`) to GitLab tokens. Startup discovers each account's numeric `userId` via `GET /api/v4/user` to suppress cross-bot self-echoes automatically.
+- **`DETENT_WEBHOOK_URL` & `DETENT_WEBHOOK_SECRET`**: All Project Hooks and Group Hooks point to `POST /hooks/gitlab` using `DETENT_WEBHOOK_SECRET`. When `admin` token and `DETENT_WEBHOOK_URL` are configured, startup idempotently ensures `hub` itself has the Detent webhook attached on GitLab (and if `hub` is empty on Day 0, exposes a bootstrap `@detent-admin` agent to initialize `hub`).
+
+Model configuration defaults to `deepseek-official` (`deepseek-v4-pro`, `https://api.deepseek.com/anthropic`, credential reference `DETENT_MODEL_API_KEY_ENV` defaulting to `DEEPSEEK_API_KEY`).
 
 ```sh
 npm run build
 npm start
 ```
 
-The standalone service leaves optional IM verification, canonical human lookups, and external agent tools unavailable unless supplied by trusted composition. Webhook authentication alone does not authorize a human command or grant a tool. Keep those integrations disabled until their evidence, scoping, and isolation requirements are met.
+## Define Agents and workflows in `hub`
+
+Detent's kernel (`src/`) contains **zero** hardcoded business logic. Every Agent is loaded dynamically from `agents/<agentId>/agent.yaml` (with optional `PROMPT.md`, `skills/<name>/SKILL.md`, and `shared/skills/<name>/SKILL.md`) on the protected `hub` branch, using **drain-before-swap** hot-reloading so in-flight turns finish posting their replies before a changed Agent swaps to its new revision.
+
+```yaml
+# agents/admin/agent.yaml — GitLab administration & hub management (hub Maintainers+ only)
+token: admin
+mention: "@detent-admin"
+priority: 100
+projects: ["*"]
+rules:
+  - events: [issue, note]
+    actions: [open, create]
+    task: Load administer and carry out the hub maintainer's request.
+---
+# agents/mr-worker/agent.yaml — Wildcard multi-project coding, CI repair & MR auto-merge
+token: bot
+mention: "@mr-worker"
+priority: 10
+projects: ["services/*"]
+rules:
+  - events: [issue, note]
+    actions: [open, create]
+    task: Load deliver. Implement the request with tests and CI, then register native auto-merge.
+  - events: [merge_request]
+    actions: [open, reopen, update, approved]
+    task: Load deliver. Check eligibility and register native auto-merge at the current SHA.
+  - events: [pipeline]
+    statuses: [failed, success]
+    route: mr
+    task: Load deliver. Repair failures or retry the merge on a successful pipeline.
+```
+
+- **Wildcard & priority routing**: `projects`, `events`, `refs`, `targets`, `actions`, and `statuses` support `*` wildcards (spanning `/`). Explicit `@mention` routes directly to that Agent; unmentioned machine events route to the highest-`priority` matching Agent. Both GitLab Project Hooks and Group Hooks work seamlessly on `/hooks/gitlab`.
+- **Generic `gitlab_api` tool**: Each non-`status_only` Agent receives `gitlab_api({ method, path, query?, body? })` bound to its configured token (`admin` or `bot`) against `/api/v4`—so `admin` can freely create/block users, create/archive projects, configure branch protections & approval rules, attach project or group webhooks (omitting `url` and `token` auto-fills `DETENT_WEBHOOK_URL` and `DETENT_WEBHOOK_SECRET`), and update `hub`, while business Agents create MRs, lint/fix `.gitlab-ci.yml`, register native `auto_merge: true`, and coordinate CI actuator repositories within their GitLab account's native permissions.
+- **Attested `observe` & confidential `status_only`**: Agents declaring `observations` can call `observe` to verify Protected CI JSON artifacts (`pass | fail | unknown | suppressed`); setting `output: { mode: status_only, observation, template }` withholds `gitlab_api` from that confidential agent and renders strictly from verified `observe` status.
+
+See [`examples/hub/agents`](examples/hub/agents) and [`examples/repos`](examples/repos) for complete reference Agents:
+- **`admin`**: User creation/blocking, project creation/archiving, branch/approval governance, project & group webhook wiring, and `hub` management.
+- **`mr-worker`**: Wildcard multi-project issue-to-MR delivery, CI self-repair, and native GitLab MR auto-merge (`auto_merge: true` + green pipeline fallback).
+- **`order-sop`**: Multi-repo delivery SOP across `order_api`, `order_helm` (with `ci/verify.py`), and `order_ansible`.
+- **`quota-ledger` & `quota-fix`**: Confidential `status_only` SQL audit reporting + Go release/rollback repair workflow.
+- **`detent`**: Self-hosting + `ops_jumpserver` universal SSH CI actuator workflow.
 
 ## Dev CLI
 
-Set `DETENT_MODE=dev` against the same disposable database as the local service:
+With `DETENT_MODE=dev` against a running local service:
 
 ```sh
-npm run detent -- dev trigger --project example --thread issue:4
+npm run detent -- dev trigger --project 17:services/example --thread issue:4
 npm run detent -- dev replay ./fixture.json
-npm run detent -- dev inspect 1
+npm run detent -- dev inspect <delivery-key>
 ```
-
-Trigger and replay only persist dev-provenance input; they do not grant permissions. The running service routes and dispatches pending admissions. Inspect returns a projected view by event ID, not raw payloads or transcripts.

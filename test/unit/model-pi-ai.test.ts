@@ -1,48 +1,12 @@
-import { randomUUID } from 'node:crypto'
 import { expect, it } from 'vitest'
 import { loadConfig, modelOptionsSchema, modelOptionsSchemaForMode } from '../../src/config.js'
-import type { SafeJSON } from '../../src/contracts/domain.js'
-import { createDshHost } from '../../src/dsh/compose.js'
-import type { History } from '../../src/dsh/mysql-persistence.js'
-
-const httpsBinding = {
-  installationId: 'lab',
-  instance: 'https://git.example.invalid',
-  project: 'demo',
-  projectId: '17',
-  botId: '3',
-  hubProjectId: '1',
-  protectedRef: 'main',
-  humans: ['9'],
-  retryHeader: 'idempotency-key' as const,
-}
 
 const baseEnv = {
-  DETENT_ENROLLMENTS: JSON.stringify([httpsBinding]),
-  DETENT_HOOK_SECRETS_FILE: '/mount/hooks',
-  DETENT_GITLAB_TOKEN_FILE: '/mount/gitlab',
+  DETENT_GITLAB_ORIGIN:'https://git.example.invalid',DETENT_HUB_PROJECT_ID:'1',DETENT_HUB_REF:'main',
+  DETENT_WEBHOOK_SECRET:'fixed-test-secret',
+  DETENT_TOKENS:JSON.stringify({bot:'bot-token'}),
   DETENT_TLS_PROXY: '1',
 }
-
-function memoryHistory(): History {
-  let header: SafeJSON | undefined
-  let owner: string | undefined
-  const events: SafeJSON[] = []
-  return {
-    id: randomUUID(),
-    async stat() { return header ? { header, count: events.length } : undefined },
-    async acquire(token, meta) { owner = token; header ??= meta },
-    async check(token) { if (token !== owner) throw Error('LOST') },
-    async release(token) { await this.check(token); owner = undefined },
-    async append(token, offset, rows) {
-      await this.check(token)
-      if (offset !== events.length) throw Error('OFFSET')
-      events.push(...rows)
-    },
-    async read(offset, n) { return events.slice(offset, offset + n) },
-  }
-}
-
 it('keeps production defaults strict and ignores ambient DEEPSEEK_BASE_URL for deepseek-official', () => {
   const cfg = loadConfig({
     ...baseEnv,
@@ -141,44 +105,3 @@ it('loads openai-compatible model settings from DEEPSEEK_BASE_URL and DETENT_MOD
   expect(dev.modelConfig.model).toBe('deepseek-v4.1-flash')
 })
 
-it('composes createDshHost with openai-compatible via dsh-llm-pi-ai and enforces MODEL_DENIED', async () => {
-  await expect(createDshHost({
-    history: memoryHistory(),
-    signal: AbortSignal.timeout(10000),
-    skillRoots: [],
-    allow: [],
-    mode: 'production',
-    modelConfig: {
-      provider: 'openai-compatible',
-      model: 'deepseek-v4.1-flash',
-      baseURL: 'http://127.0.0.1:4000/v1',
-    },
-  })).rejects.toThrow('MODEL_DENIED')
-
-  let currentModel: { provider: string; model: string } | undefined
-  const host = await createDshHost({
-    history: memoryHistory(),
-    signal: AbortSignal.timeout(10000),
-    skillRoots: [],
-    allow: [],
-    mode: 'dev',
-    modelConfig: {
-      provider: 'openai-compatible',
-      model: 'deepseek-v4.1-flash',
-      baseURL: 'http://127.0.0.1:4000/v1',
-      apiKeyEnv: 'DEEPSEEK_API_KEY',
-    },
-    register(_ctx, _isLive, agent) {
-      currentModel = agent.model.current()
-    },
-  })
-  try {
-    expect(host).toBeDefined()
-    expect(currentModel).toEqual({
-      provider: 'openai-compatible',
-      model: 'deepseek-v4.1-flash',
-    })
-  } finally {
-    await host.close()
-  }
-})

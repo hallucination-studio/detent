@@ -235,9 +235,7 @@ describe('runtime and cli', () => {
       runId: 'test-run-1',
       stack,
       baseEnv: { GITLAB_BOT_TOKEN: 'must-be-stripped', GITLAB_TOKEN: 'must-be-stripped' },
-      inputEnv: {
-        DETENT_ENROLLMENTS: JSON.stringify([{ installationId: 'inst-1' }]),
-      },
+      inputEnv:{DETENT_HUB_PROJECT_ID:'3',DETENT_WEBHOOK_SECRET:'fixed-test-secret'},
       secrets: {
         gitlabTokens: { bot: 'bot-token-value-1234' },
         mysqlPassword: 'mysql-password-value',
@@ -248,10 +246,9 @@ describe('runtime and cli', () => {
       expect(prepared.env.GITLAB_BOT_TOKEN).toBeUndefined()
       expect(prepared.env.GITLAB_TOKEN).toBeUndefined()
       expect(prepared.env.DEEPSEEK_API_KEY).toBe('model-key-value')
-      expect((await stat(prepared.hooksFile)).mode & 0o777).toBe(0o600)
+      expect(prepared.env.DETENT_WEBHOOK_SECRET).toBe('fixed-test-secret')
       expect((await stat(prepared.gitlabTokenFile)).mode & 0o777).toBe(0o600)
-      const tokenJson = JSON.parse(await readFile(prepared.gitlabTokenFile, 'utf8'))
-      expect(tokenJson).toEqual({ 'inst-1': 'bot-token-value-1234' })
+      expect(JSON.parse(await readFile(prepared.gitlabTokenFile,'utf8'))).toEqual({bot:'bot-token-value-1234'})
       expect(prepared.mysqlPasswordFile).toBeDefined()
     } finally {
       await rm(prepared.tempDir, { recursive: true, force: true })
@@ -493,7 +490,7 @@ describe('case2-quota-ledger: identity resolution and strict grants', () => {
     expect(() =>
       assertStrictQuotaGrants('OBSERVER', [
         'GRANT USAGE ON *.* TO `obs`@`%`',
-        'GRANT SELECT ON `detent`.`thread_route` TO `obs`@`%`',
+        'GRANT SELECT ON `detent`.`dsh_kv` TO `obs`@`%`',
         'GRANT SELECT ON `detent`.`dsh_session` TO `obs`@`%`',
         'GRANT SELECT ON `detent`.`dsh_event` TO `obs`@`%`',
       ], 'detent'),
@@ -507,7 +504,7 @@ describe('case2-quota-ledger: identity resolution and strict grants', () => {
     expect(() =>
       assertStrictQuotaGrants('OBSERVER', [
         'GRANT USAGE ON *.* TO `obs`@`%`',
-        'GRANT SELECT ON `detent`.`thread_route` TO `obs`@`%`',
+        'GRANT SELECT ON `detent`.`dsh_kv` TO `obs`@`%`',
       ], 'detent'),
     ).toThrow(/observer privileges/)
   })

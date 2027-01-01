@@ -1,0 +1,15 @@
+token: bot
+mention: "@mr-worker"
+priority: 10
+projects: ["services/*"]
+rules:
+  - events: [issue, note]
+    actions: [open, create]
+    task: Load deliver. Implement the request with tests and CI, then register native auto-merge.
+  - events: [merge_request]
+    actions: [open, reopen, update, approved]
+    task: Load deliver. Check eligibility and register native auto-merge at the current SHA.
+  - events: [pipeline]
+    statuses: [failed, success]
+    route: mr
+    task: Load deliver. Repair failures or retry the merge on a successful pipeline.

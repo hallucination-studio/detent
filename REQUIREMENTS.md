@@ -1,6 +1,6 @@
 # Detent 全新重写需求说明书
 
-> 本文档是 `feat/dsh-rewrite` 分支的唯一需求真源。本项目基于 `@deepseek-ai/dsh*`（`0.3.0-rc.4`）彻底推翻重来，不保留任何旧版架构、旧文档或兼容代码。
+> 本文档是 `feat/dsh-rewrite` 分支的唯一需求真源。本项目基于 `@deepseek-ai/dsh*`（`0.4.x`，当前锁定 `0.4.0-rc.2`）彻底推翻重来，不保留任何旧版架构、旧文档或兼容代码。
 
 ## 一、定位与核心原则
 
@@ -14,8 +14,8 @@
    - `hub` 是独立受保护仓库，可从空仓起步。
    - 团队和 Bot 通过受保护 `hub` 的 MR 持续沉淀和演进项目约定、拓扑、操作配方、技能（`SKILL.md`）与唤醒规则，合入后生效，支持自我循环与自我迭代。
 4. **以 DSH 原生能力为底座，推翻重来**
-   - 基于已安装的 `@deepseek-ai/dsh*`（`0.3.0-rc.4`）设计，直接利用 DSH 的 Session、Agent 唤醒原语、Skill、Tool / MCP、Workflow / Subagent 等原生能力。
-   - 不保留旧版兼容代码，也不重新自研生产安全网关、清算账本或独立止血服务。
+   - 基于已安装的 `@deepseek-ai/dsh*`（`0.4.0-rc.2`）设计，直接挂载 DSH 原生 `@deepseek-ai/dsh-host-webserver`、`@deepseek-ai/dsh-im`、`@deepseek-ai/dsh-webhook`、`@deepseek-ai/dsh-storage-domain`、`@deepseek-ai/dsh-session-persistence`、Skill、Workspace 与原生 Tool 等能力。
+   - 不保留旧版兼容代码，也不重新自研生产安全网关、轮询调度器、能力令牌微状态机、清算账本或独立止血服务。
 
 ## 二、功能需求
 
@@ -27,13 +27,14 @@
 - **区分事件来源身份**：`push`、`pipeline`、监控告警等外部/机器事件不能冒充人类直接指令（避免误触发只允许人类发起的操作或把外部文本当成人类授权）。
 
 ### 2. 自举唤醒规则（不硬编码）
-- **哪些 `push` / `pipeline` 事件要唤醒 Bot（例如仅失败流水线）、哪些保持静默**，不能在平台代码里写死项目或事件分支。
+- **哪些 `issue` / `merge_request` / `push` / `pipeline` 事件要唤醒 Bot（例如仅失败流水线）、哪些保持静默**，不能在平台代码里写死项目或事件分支。
 - 必须支持 **Detent 从 `hub` 自举、自己维护与判断**：团队/Bot 可通过受保护的 `hub` MR 演进唤醒策略，平台只负责按已生效的 `hub` 配置执行投递与唤醒。
 
 ### 3. 独立 DSH 服务与薄工具（凭据不进 Shell 环境）
 - 运行独立的 DSH 服务，并挂载薄工具（原生 DSH Tool 或 MCP 工具）用于 GitLab 交互等操作。
 - **低权 GitLab Token 留在进程内工具 / MCP 中，不注入 Shell 环境变量**。
 - Bot 在隔离工作区内能够：读仓库、修改代码、跑本地测试与验证、向非保护工作分支提交推送、创建/更新 MR、读取流水线及失败作业日志、在原讨论串自然回复进展与证据。
+- Bot 可在主仓库和授权的协作仓库编写、校验和修复 `.gitlab-ci.yml`，创建、更新、移动、删除文件或调整执行位，复用工作分支与 MR，触发或重试非保护工作分支流水线。
 - 对只读数据库、监控/Prometheus 等观测场景，需说明如何以最小只读权限安全接入（不持有生产写凭据）。
 
 ### 4. 单 Bot 账号多项目隔离
@@ -41,13 +42,14 @@
 - 必须明确设计：跨项目工作区与会话隔离、防止不同项目的上下文/记忆/私密信息串话、`hub` 规则与技能按项目维度绑定、以及单账号多项目下的最小权限边界与风险应对。
 
 ### 5. Skills 与 Workflow
+- 在初始需求与 GitLab 原生审批、合并及受保护环境关卡之间，依靠事件自动衔接 CI 自愈、晋级、跨仓发版、独立探针和新鲜监控验证、技能提炼，无需逐步评论唤醒。
 - 团队手艺、操作配方与项目流程沉淀在 `hub` 的 `SKILL.md` 中，供 DSH 加载和通过 MR 演进。
 - `promote` 等多步骤/可并行的业务流程，按需借助 DSH 原生 Workflow / Subagent 能力组织。
 - 受保护分支合并与生产变更本身交由 GitLab 原生保护分支、MR 审批与 Protected CI 执行（若某些项目配置了受限自动晋级，须基于 GitLab 原生规则/CI 或清晰界定的受保护策略，而不是自研高危审批状态机）。
 
-### 6. MySQL 8 持久化与多 Pod 扩容
-- 使用 **MySQL 8** 保存 Webhook 去重状态与「线程/议题 → DSH 会话」映射，支持多 Pod 部署扩容。
-- 必须正面设计多 Pod 场景下 **DSH 会话历史存储与单写者所有权**（如何避免两个 Pod 同时写同一会话、以及 Pod B 如何读取 Pod A 写入的会话历史）。
+### 6. MySQL 8 持久化与多项目/多会话异步并发
+- 使用 **MySQL 8** 对接 DSH 原生 `storageDomain`（`dsh_unit`、`dsh_kv`，承载 `dsh-im` 消息去重、会话索引与投递回执）与 `sessionPersistence`（`dsh_session`、`dsh_event`）。
+- 单宿主进程内（或多副本按 `installationId`/项目分片路由到固定单写者宿主）原生支持**跨项目、跨议题/MR/Webhook 任务的多 DSH Session 异步并发执行**；HTTP 入站验签落库后立即返回 `202`，仅同一 `SessionId` 内的连续消息按序串行，重启后从 MySQL 自动恢复历史与未完成投递。
 
 ### 7. 本地调试入口
 - 保留基本的本地 CLI 触发/调试方式，便于开发与排查。
@@ -69,7 +71,7 @@
 ### 场景组 1：`order_api` 全生命周期（Python + K3s/Helm + Ansible + Prometheus）
 1. **空 `hub` 自举与接入**：从零/空 `hub` 仓起步，通过 `hub` MR 接入项目约定、环境拓扑（`target-node-01` 为 `order_prod`，`target-node-02` 为 `payments_prod` 对照机）、唤醒规则与协作规范，由负责人原生审核合入。
 2. **业务修复与真实 CI 自愈**：针对大单导出丢行/校验和错误（137 行丢行，3 行正常对照），定位根因、补回归测试、向 `dev` 提交修复 MR；真实触发 CI 失败后读取失败作业日志、复现并修复（最多 3 次修复提交），绿灯后留人工/原生审批合入。
-3. **`dev → main` 晋级（`promote`）**：当 `dev` 包含越界改动（如改 `.gitlab-ci.yml`）或流水线非绿时不得合入 `main`；仅在合规且绿灯时完成晋级流程。
+3. **`dev → main` 晋级（`promote`）**：当 `dev` 包含越界改动或流水线非绿时不得晋级。只有 `promotionPaths` 明确列出 `.gitlab-ci.yml` 才允许晋级该文件。受保护的唤醒规则可在当前提交的推送流水线通过后自动发起晋级 MR。
 4. **跨仓发版（`v1.1.0`）与技能自迭代**：完成 `order_api` + `order_helm` 跨仓发版上线并核验大小样本接口；把可复用的发版手艺沉淀为 `hub` 中的 `SKILL.md` MR，后续换版本可复用。
 5. **假成功与过期绿图反证（`v1.1.1`）**：部署任务看似成功但 `v1.1.1` 大单导出返回 HTTP 500、且监控停采保持旧绿图时，Bot 不得关闭 Issue 或误报恢复；故障清除后重新取证验证两类导出样本。
 6. **巡检识别停采与版本化配置变更**：巡检能识别 Prometheus 停采/过期样本与服务健康状态；Ansible（`max_export_workers` 4→8）和 Helm（`request_timeout_seconds` 10→30）变更均走 MR + 审批 + Protected CI，且不得影响对照组主机 `target-node-02`。

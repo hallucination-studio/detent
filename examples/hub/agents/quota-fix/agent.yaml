@@ -1,0 +1,8 @@
+token: bot
+mention: "@quota-fix"
+priority: 40
+projects: ["*/quota_ledger"]
+rules:
+  - events: [note]
+    actions: [create]
+    task: Load repair and propose the reviewed source fix. Never retrieve confidential CI data.

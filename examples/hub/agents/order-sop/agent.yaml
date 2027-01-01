@@ -1,0 +1,38 @@
+token: bot
+mention: "@order-sop"
+priority: 50
+projects: ["*/order_api", "*/order_helm", "*/order_ansible"]
+observations:
+  rollout: {projectId: "4", ref: main, source: api, job: verify-live, artifact: evidence.json, maxAgeSeconds: 90}
+rules:
+  - projects: ["*/order_api"]
+    events: [issue, note]
+    actions: [open, create]
+    task: Load promote. Reproduce the issue and propose the change with tests and GitLab CI.
+  - projects: ["*/order_api"]
+    events: [pipeline]
+    refs: [dev]
+    statuses: [success]
+    task: Load promote. Verify the latest dev pipeline and propose dev to main for review.
+  - projects: ["*/order_api"]
+    events: [merge_request]
+    actions: [merge]
+    statuses: [merged]
+    refs: [dev]
+    targets: [main]
+    task: Prepare the companion release MR. Follow promote.
+  - events: [pipeline]
+    refs: ["detent/*"]
+    statuses: [failed, success]
+    route: mr
+    task: Verify the source SHA. Repair failed CI on the same branch or summarize the successful check.
+  - projects: ["*/order_helm"]
+    events: [pipeline]
+    refs: [main]
+    statuses: [success]
+    task: Verify rollout and propose a reusable skill. Use observe rollout with the event SHA. Status is posted automatically.
+    report: {projectId: "1", issue: "1", observation: rollout}
+  - projects: ["*/order_api"]
+    events: [push]
+    refs: [refs/heads/main]
+    task: Consult patrol before proposing tuning MRs.

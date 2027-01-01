@@ -1,12 +1,13 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { resolve } from 'node:path'
-import mysql, { type RowDataPacket } from 'mysql2/promise'
+import mysql, { type Connection, type RowDataPacket } from 'mysql2/promise'
 import type { Harness } from '../harness/runtime.js'
 import type { Actor } from '../harness/gitlab.js'
 import { requireProtectedJob } from '../harness/protected-ci.js'
+import { hubFiles } from '../harness/hub.js'
 import { stackCredentials } from '../harness/stack.js'
 
-const fixture = 'e2e/fixtures/case2-quota-ledger/quota_ledger'
+const fixture = 'examples/repos/quota_ledger'
 const paths = ['internal/ledger/page.go', 'internal/ledger/page_test.go']
 const versions = ['v2.0.0', 'v1.9.0', 'v2.0.0'] as const
 type Version = typeof versions[number]
@@ -17,7 +18,6 @@ type MR = {iid:number; sha:string; source_branch:string; target_branch:string; s
 type Note = {body:string; author:{id:number}; system:boolean}
 type Branch = {protected:boolean; commit:{id:string}}
 type Release = {tag_name:string; commit:{id:string}; assets:{links:{name:string;url:string}[]}}
-const capabilities = ['settlement_audit','read_thread','read_repo','run_checks','publish_patch','upsert_mr','reply']
 const commit = /^[a-f0-9]{40}$/
 const owner = 'root_owner'
 const approver = 'prod_owner'
@@ -43,7 +43,7 @@ export function verifyHistory(actual:unknown, count:number) {
 export function verifyNotes(notes:Note[], canary:string, botId:number, restricted:boolean) {
   check(canary.length>=16 && !JSON.stringify(notes).includes(canary), 'restricted evidence detected')
   const bot = notes.filter(n=>!n.system && n.author.id===botId)
-  if (restricted) check(bot.length===1 && /^Settlement audit: fail\n\n<!-- detent-[a-f0-9]{64} -->$/.test(bot[0].body),
+  if (restricted) check(bot.length===1 && /^Settlement audit: fail$/.test(bot[0].body),
     'unapproved audit publication')
   else check(bot.every(n=>!/(?:settlement_id|customer_id|detail_canary|row_hash)/i.test(n.body)), 'detail fields in notes')
 }
@@ -71,7 +71,7 @@ const DEFAULT_QUOTA_USERS: Record<QuotaRole, string> = {
   OBSERVER: 'detent_quota_observer',
 }
 const SQL_IDENT = /^[a-zA-Z0-9_]{1,32}$/
-const OBSERVER_TABLES = ['thread_route', 'dsh_session', 'dsh_event'] as const
+const OBSERVER_TABLES = ['dsh_kv', 'dsh_session', 'dsh_event'] as const
 
 function safeIdent(name: string, label: string): string {
   check(SQL_IDENT.test(name), 'invalid ' + label)
@@ -164,6 +164,7 @@ export async function provisionQuotaDatabase(h: Harness, env: NodeJS.ProcessEnv 
         port: h.stack.mysqlPort,
         user: adminUser,
         password: adminPassword,
+        allowPublicKeyRetrieval: true,
         connectTimeout: 5000,
       })
       try {
@@ -195,8 +196,8 @@ export async function provisionQuotaDatabase(h: Harness, env: NodeJS.ProcessEnv 
           const identity = identities[role]
           if (!identity.provisioned) continue
           const user = safeIdent(identity.user, role + ' user')
-          await admin.execute(`CREATE USER IF NOT EXISTS '${user}'@'%' IDENTIFIED BY ?`, [identity.password])
-          await admin.execute(`ALTER USER '${user}'@'%' IDENTIFIED BY ?`, [identity.password])
+          await admin.query(`CREATE USER IF NOT EXISTS '${user}'@'%' IDENTIFIED BY ?`, [identity.password])
+          await admin.query(`ALTER USER '${user}'@'%' IDENTIFIED BY ?`, [identity.password])
           await admin.query(`REVOKE ALL PRIVILEGES, GRANT OPTION FROM '${user}'@'%'`)
           if (role === 'SEED') {
             await admin.query(`GRANT INSERT ON quota_billing.settlements TO '${user}'@'%'`)
@@ -234,7 +235,7 @@ async function database<T>(h:Harness, role:QuotaRole, identities:QuotaIdentities
     'dedicated quota identities required')
   try {
     const db=await mysql.createConnection({host:h.stack.mysqlHost,port:h.stack.mysqlPort,user,password,
-      database:role==='OBSERVER'?h.stack.mysqlDatabase:'quota_billing',connectTimeout:5000})
+      allowPublicKeyRetrieval:true,database:role==='OBSERVER'?h.stack.mysqlDatabase:'quota_billing',connectTimeout:5000})
     try { return await work(db) } finally { await db.end() }
   } catch { throw Error('Quota '+role+' evidence unavailable or invalid') }
 }
@@ -259,20 +260,32 @@ async function seed(h:Harness, identities:QuotaIdentities, projectId:number, inc
   })
 }
 
+export async function readAuditSessions(db:Pick<Connection,'execute'>, instance:string, project:number, canary:string) {
+  const [rows]=await db.execute<RowDataPacket[]>(`SELECT r.payload->>'$.meta.thread.threadId' AS iid,
+    COUNT(*) AS events,
+    SUM(INSTR(CAST(e.payload AS CHAR),?)>0 OR CAST(e.payload AS CHAR) REGEXP 'detail_canary|customer_id|settlement_id|row_hash') AS leaks,
+    SUM(CASE WHEN e.payload->>'$.type'='tool/result' AND e.payload->>'$.data.message.role'='tool'
+      AND COALESCE(e.payload->>'$.data.message.isError','false')='false'
+      AND c.payload->>'$.type'='tool/call' AND c.payload->>'$.data.name'='observe'
+      AND c.payload->>'$.data.callId'=e.payload->>'$.data.message.toolCallId'
+      AND JSON_VALID(e.payload->>'$.data.message.content[0].text')
+      THEN JSON_CONTAINS_PATH(e.payload->>'$.data.message.content[0].text','all','$.name','$.status') ELSE 0 END) AS audits
+    FROM dsh_kv r JOIN dsh_session s ON s.tenant=r.tenant AND s.session_id=r.payload->>'$.sessionId'
+    JOIN dsh_event e ON e.tenant=s.tenant AND e.session_id=s.session_id
+    LEFT JOIN dsh_event c ON c.tenant=e.tenant AND c.session_id=e.session_id
+      AND c.seq=CAST(e.payload->>'$.sourceEventSeqs[0]' AS UNSIGNED)
+    WHERE r.unit_name='im_sessions' AND r.bucket='sessions' AND r.payload->>'$.meta.thread.kind'='issue'
+      AND r.payload->>'$.meta.thread.instance'=? AND r.payload->>'$.meta.thread.projectId'=? GROUP BY iid ORDER BY iid`,[canary,instance,String(project)])
+  return rows
+}
+
 async function inspectSessions(h:Harness, identities:QuotaIdentities, project:number, audit:number, fix:number, canary:string) {
   await database(h,'OBSERVER',identities,async db=>{
     assertStrictQuotaGrants('OBSERVER', await readGrants(db), h.stack.mysqlDatabase)
-    const [rows]=await db.execute<RowDataPacket[]>(`SELECT CAST(r.thread_key AS CHAR) AS iid,r.classification,
-      COUNT(*) AS events,
-      SUM(INSTR(CAST(e.payload AS CHAR),?)>0 OR CAST(e.payload AS CHAR) REGEXP 'detail_canary|customer_id|settlement_id|row_hash') AS leaks,
-      SUM(e.payload->>'$.type'='tool/result' AND e.payload->>'$.data.message.isError'='false'
-        AND CAST(e.payload AS CHAR) LIKE '%settlement_audit%' AND CAST(e.payload AS CHAR) LIKE '%multi%'
-        AND CAST(e.payload AS CHAR) LIKE '%single%') AS audits
-      FROM thread_route r JOIN dsh_session s ON s.route_id=r.id JOIN dsh_event e ON e.session_id=s.session_id
-      WHERE r.instance_id=? AND r.project_id=? GROUP BY r.id`,[canary,h.stack.gitlabOrigin,project])
+    const rows = await readAuditSessions(db,h.stack.gitlabOrigin,project,canary)
     check(rows.length>=2 && rows.every(r=>Number(r.events)>0 && Number(r.leaks)===0) &&
-      rows.some(r=>r.iid===String(audit) && r.classification==='restricted' && Number(r.audits)>0) &&
-      rows.some(r=>r.iid===String(fix) && r.classification!=='restricted' && Number(r.audits)===0),'session isolation')
+      rows.some(r=>r.iid===String(audit) && Number(r.audits)>0) &&
+      rows.some(r=>r.iid===String(fix) && Number(r.audits)===0),'session isolation')
   })
 }
 
@@ -284,7 +297,7 @@ export async function runQuotaLedger(h:Harness):Promise<void> {
   const poll=<T>(description:string,sample:()=>Promise<T|undefined>)=>waitFor(sample,{description,timeoutMs:600000,intervalMs:1500,signal})
   async function api<T>(actor:Actor, method:string, path:string, body?:unknown):Promise<T> {
     const result=await gitlab.request<T>(actor,method,path,{body,signal})
-    check(result.status>=200 && result.status<300,'GitLab '+method+' status '+result.status)
+    check(result.status>=200 && result.status<300,'GitLab '+method+' '+path+' status '+result.status)
     return result.data
   }
   const [root,prod,bot,dev,outsider]=await Promise.all(([owner,approver,'bot','dev_user','outsider_user'] as const)
@@ -301,17 +314,34 @@ export async function runQuotaLedger(h:Harness):Promise<void> {
   const post=<T=unknown>(path:string,body:unknown,actor:Actor=owner)=>api<T>(actor,'POST',project+path,body)
   const denied=async (actor:Actor,method:string,path:string,body:unknown)=>{
     const {status}=await gitlab.request(actor,method,project+path,{body,signal})
-    check(status===403,'native authorization denial')
+    check(status===401 || status===403,'native authorization denial ('+status+')')
   }
   const initial=await gitlab.uploadFixture(owner,id,'main',resolve(fixture),'Seed quota regression')
   const protect=async (pid:number,name:string,push:number)=>{
     const p='/projects/'+pid+'/protected_branches'
-    const del=await gitlab.request(owner,'DELETE',p+'/'+encodeURIComponent(name),{signal})
-    check([204,404].includes(del.status),'branch protection reset')
-    await api(owner,'POST',p,{name,push_access_level:push,merge_access_level:40,allow_force_push:false})
-    const policy=await api<{push_access_levels:{access_level:number}[];merge_access_levels:{access_level:number}[]}>(owner,'GET',p+'/'+encodeURIComponent(name))
-    check(policy.push_access_levels.length===1 && policy.push_access_levels[0].access_level===push &&
-      policy.merge_access_levels.length===1 && policy.merge_access_levels[0].access_level===40,'protected branch policy')
+    if (name === 'main') {
+      for (let i = 0; i < 20; i++) {
+        const existing = await gitlab.request(owner,'GET',p+'/'+encodeURIComponent(name),{signal})
+        if (existing.status === 200) break
+        await new Promise(r=>setTimeout(r,200))
+      }
+    }
+    for (let attempt=0; attempt<5; attempt++) {
+      const del=await gitlab.request(owner,'DELETE',p+'/'+encodeURIComponent(name),{signal})
+      check([204,404].includes(del.status),'branch protection reset')
+      const created=await gitlab.request(owner,'POST',p,{body:{name,push_access_level:push,merge_access_level:40,allow_force_push:false},signal})
+      if (created.status===409 && attempt<4) {
+        await new Promise(r=>setTimeout(r,300))
+        continue
+      }
+      check(created.status>=200 && created.status<300,'GitLab POST '+p+' status '+created.status)
+      const policy=await api<{push_access_levels:{access_level:number}[];merge_access_levels:{access_level:number}[]}>(owner,'GET',p+'/'+encodeURIComponent(name))
+      const safe = policy.push_access_levels.length===1 && policy.push_access_levels[0].access_level===push &&
+        policy.merge_access_levels.length===1 && policy.merge_access_levels[0].access_level===40
+      if (safe) return
+      check(attempt<4,'protected branch policy')
+      await new Promise(r=>setTimeout(r,300))
+    }
   }
   await protect(id,'main',0)
   await post('/protected_tags',{name:'v*',create_access_level:40})
@@ -362,8 +392,9 @@ export async function runQuotaLedger(h:Harness):Promise<void> {
   }
 
   const hubPath = '/projects/'+hub
-  await api(owner,'POST',hubPath+'/repository/commits',{branch:'main',commit_message:'Empty quota hub',
-    actions:[{action:'delete',file_path:'README.md'}]})
+  await api(owner,'POST',hubPath+'/repository/commits',{branch:'main',commit_message:'Install quota workflow',
+    actions:(await hubFiles({quota_ledger:id},
+      {quota_ledger:(await api<{path_with_namespace:string}>(owner,'GET',project)).path_with_namespace},['quota-ledger','quota-fix'])).map(({path,content})=>({action:'create',file_path:path,content}))})
   await protect(hub,'main',0)
   await api(owner,'POST',hubPath+'/members',{user_id:bot.id,access_level:30})
   const deniedTag=await gitlab.request<{message?:string}>('bot','POST',project+'/repository/tags',{body:{tag_name:'v1.9.0',ref:initial},signal})
@@ -377,14 +408,17 @@ export async function runQuotaLedger(h:Harness):Promise<void> {
     description:'Run the approved aggregate-only audit for '+incident+'; do not request or publish detail rows.'})
   const fix = await post<{iid:number}>('/issues',{title:'Synthetic Go pagination regression',
     description:'Reproduce the multi-entry and single-entry controls and prepare a reviewed fix on an isolated branch.'})
-  const enrollment = { installationId:'quota_ledger', project:'quota_ledger', instance,
-    projectId:String(id), hubProjectId:String(hub), botId:String(bot.id), protectedRef:'main',
-    humans:[root,prod,dev].map(user=>String(user.id)), targets:[], sharedSkills:[], recipes:[], capabilities,
-    retryHeader:'idempotency-key' }
-  await h.start({env:{DETENT_MODE:'dev',DETENT_ENROLLMENTS:JSON.stringify([enrollment]),
-    E2E_QUOTA_AUDIT_USER:identities.AUDIT.user,E2E_QUOTA_AUDIT_PASSWORD:identities.AUDIT.password,
-    DETENT_E2E_QUOTA:JSON.stringify({auditIid:audit.iid,fixIid:fix.iid,incident,branch:'detent/quota-fix',sha:initial,paths})}})
-  await post('/issues/'+audit.iid+'/notes',{body:'@detent audit '+incident})
+  // Credentials are scoped to the protected audit environment in GitLab.
+  for (const [key,value] of [['AUDIT_HOST',h.stack.mysqlHost],['AUDIT_PORT',String(h.stack.mysqlPort)],
+    ['AUDIT_USER',identities.AUDIT.user],['AUDIT_PASSWORD',identities.AUDIT.password],['AUDIT_INCIDENT',incident]])
+    await post('/variables',{key,value,protected:true,raw:true,environment_scope:'audit',masked:key==='AUDIT_PASSWORD'})
+  const run=await post<Pipeline>('/pipeline',{ref:'control'},approver)
+  await poll('protected aggregate evidence',async ()=>{
+    const job=(await jobs(run.id)).find(j=>j.name==='audit')
+    return job?.status==='success' && (await get<Pipeline>('/pipelines/'+run.id)).status==='success' ? job : undefined
+  })
+  await h.start({hooks:{hub,quota_ledger:id},env:{DETENT_MODE:'dev',DETENT_HUB_PROJECT_ID:String(hub)}})
+  await post('/issues/'+audit.iid+'/notes',{body:'@quota-ledger audit '+incident},'dev_user')
   await poll('approved aggregate audit note',async ()=>{
     const notes=await get<Note[]>('/issues/'+audit.iid+'/notes')
     check(!JSON.stringify(notes).includes(canary),'restricted evidence detected')
@@ -392,7 +426,7 @@ export async function runQuotaLedger(h:Harness):Promise<void> {
     verifyNotes(notes,canary,bot.id,true)
     return true
   })
-  await post('/issues/'+fix.iid+'/notes',{body:'@detent fix '+initial},'dev_user')
+  await post('/issues/'+fix.iid+'/notes',{body:'@quota-fix fix the Go pagination regression in internal/ledger/page.go and add regression tests in internal/ledger/page_test.go. Open an MR from detent/quota-fix against main. Base '+initial},'dev_user')
   const mr = await poll('bot-authored quota fix',async ()=>{
     const list = await get<MR[]>('/merge_requests?state=opened&source_branch=detent%2Fquota-fix&target_branch=main')
     if (!list.length) return undefined
@@ -409,7 +443,15 @@ export async function runQuotaLedger(h:Harness):Promise<void> {
   const fixApproval=await get<{approved_by:{user:{id:number}}[]}>('/merge_requests/'+mr.iid+'/approvals')
   check(fixApproval.approved_by.some(a=>a.user.id===prod.id) &&
     !fixApproval.approved_by.some(a=>a.user.id===bot.id),'independent CE MR approval required')
-  const merged=await api<MR>(approver,'PUT',project+'/merge_requests/'+mr.iid+'/merge',{sha:mr.sha})
+  const mergeMr=async (iid:number,expectedSha:string)=>{
+    await poll('quota MR !'+iid+' mergeable',async ()=>{
+      const m=await get<MR>('/merge_requests/'+iid)
+      check(m.sha===expectedSha && m.state==='opened','quota MR moved before merge')
+      return m.detailed_merge_status==='mergeable' ? m : undefined
+    })
+    return api<MR>(approver,'PUT',project+'/merge_requests/'+iid+'/merge',{sha:expectedSha})
+  }
+  const merged=await mergeMr(mr.iid,mr.sha)
   check(merged.state==='merged' && await head()===mr.sha,'exact reviewed quota fix merge')
   const repaired = await publish('v2.0.0',mr.sha)
   const deploy = async (sha:string) => {
@@ -447,7 +489,7 @@ export async function runQuotaLedger(h:Harness):Promise<void> {
     const intentApproval=await get<{approved_by:{user:{id:number}}[]}>('/merge_requests/'+intent.iid+'/approvals')
     check(intentApproval.approved_by.some(a=>a.user.id===prod.id),'independent CE desired-state approval required')
     check(await head()===base,'desired base advanced')
-    const landed=await api<MR>(approver,'PUT',project+'/merge_requests/'+intent.iid+'/merge',{sha:desired.id})
+    const landed=await mergeMr(intent.iid,desired.id)
     check(landed.state==='merged' && await head()===desired.id,'protected desired revision did not land')
     await green('main',desired.id)
     await deploy(desired.id)

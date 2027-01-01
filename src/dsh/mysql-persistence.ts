@@ -1,74 +1,15 @@
-import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { SessionId, SessionLogOffset, type SessionEvent, type SessionHeader } from '@deepseek-ai/dsh-session'
 import SessionPersistence, {
   SessionPersistenceRevision, SessionPersistenceNotFoundError, SessionAlreadyOwnedError,
   SessionAlreadyExistsError, SessionHandleClosedError, SessionReadOnlyError,
-  SessionOwnershipLostError, assertContiguous, assertStoredId, assertVersion,
+  assertContiguous, assertStoredId, assertVersion,
   materializeAppendBatch, materializeCreateHeader, validateStoredEvents,
   type SessionPersistenceCreateOptions, type SessionHandle, type SessionAccess,
 } from '@deepseek-ai/dsh-session-persistence'
-import type { SafeJSON } from '../contracts/domain.js'
-import { StoreError, type HistoryHandle, type Store } from '../db/index.js'
+import { check, type Row, type Transaction } from '../db/client.js'
 
-// One repository bound by trusted code to one lease and one session. acquire,
-// append and release must compare the handle token inside the DB transaction.
-export interface History {
-  id: string
-  parent?: string
-  stat(): Promise<{ header: SafeJSON, count: number } | undefined>
-  acquire(token: string, create?: SafeJSON): Promise<void>
-  read(offset: number, length: number): Promise<readonly SafeJSON[]>
-  append(token: string, offset: number, events: readonly SafeJSON[]): Promise<void>
-  check(token: string): Promise<void>
-  release(token: string): Promise<void>
-}
-
-// Each DSH token refers to exactly one DB handle. The handle has its own
-// writer UUID, checked under the route + session locks on every write/flush.
-export function bindHistory(scope: ReturnType<Store['history']['scoped']>, id: string, parent?: string): History {
-  const writers = new Map<string,HistoryHandle>()
-  function writer(token: string) {
-    const handle = writers.get(token)
-    if (!handle) throw new StoreError('ownership_lost')
-    return handle
-  }
-  return {
-    id, parent,
-    async stat() {
-      try {
-        const {header,eventCount} = await scope.stat(id)
-        return {header,count:eventCount}
-      } catch (error) {
-        if (error instanceof StoreError && error.code === 'not_found') return undefined
-        throw error
-      }
-    },
-    async acquire(token, create) {
-      const handle = create === undefined
-        ? await scope.open(id,'write')
-        : await scope.create(create,{parentId:parent})
-      writers.set(token,handle)
-    },
-    async read(offset,length) {
-      const reader = await scope.open(id,'read')
-      try { return await reader.read(offset,offset+length) }
-      finally { await reader.close() }
-    },
-    async append(token,offset,events) {
-      if (events.length && (events[0] as {seq?:number})?.seq !== offset) throw new StoreError('invalid_sequence')
-      await writer(token).append(events)
-    },
-    check: token => writer(token).flush(),
-    async release(token) {
-      const handle = writer(token)
-      writers.delete(token)
-      await handle.close()
-    },
-  }
-}
 type Options = { signal?: AbortSignal }
-const lost = (id: SessionId) => new SessionOwnershipLostError(id)
 
 // Provider failures may include raw transport diagnostics. Keep the structured
 // failure boundary without copying those strings into the resumed transcript.
@@ -89,154 +30,136 @@ function safeEvent(event: SessionEvent): SessionEvent {
   return event
 }
 
+/** One hub agent per context, one DSH writer per live session. */
 export class MysqlPersistence extends SessionPersistence {
-  private failed = false
-  private readonly instance = randomUUID()
-  private readonly handles = new Set<SessionHandle>()
-  constructor(ctx: Context, private readonly history: History) {
+  private readonly writers = new Map<SessionId, SessionHandle>()
+
+  constructor(ctx: Context, private tx: Transaction, private tenant: string) {
     super(ctx)
-    // PersistedSessionData writes only pre-entry events. After entry the
-    // provider owns live events, including the wake splice and turn end.
-    ctx.on('session/event', (session, event) => {
-      if (session.id !== history.id) return
-      const writer = [...this.handles].find(h => h.access === 'write')
-      if (!writer) { this.failed = true; return }
-      void writer.append([safeEvent(event)]).catch(() => { this.failed = true })
+    // SessionData writes the initial prefix. The backend owns events after entry.
+    ctx.on('session/event', (session,event) => {
+      void this.writer(session.id).append([safeEvent(event)]).catch(() => {
+        ctx.logger.error('Session %s failed to append',session.id)
+      })
     })
-    ctx.on('session/flush', session => {
-      if (session.id !== history.id) throw Error('NOT_BOUND')
-      return this.flush()
-    })
+    ctx.on('session/flush', session => this.writer(session.id).flush())
     ctx.effect(() => async () => {
-      await Promise.all([...this.handles].map(h => h.close()))
+      await Promise.all([...this.writers.values()].map(handle => handle.close()))
     })
   }
 
-  private validate(header: SessionHeader) {
+  private writer(id: SessionId) {
+    const handle = this.writers.get(id)
+    if (!handle) throw new SessionPersistenceNotFoundError(id)
+    return handle
+  }
+
+  capabilities() { return {delete:false} }
+  async reserveDeletion(): Promise<never> { throw Error('Session deletion unsupported') }
+
+  private snapshot(row: Row) {
+    const header: SessionHeader = JSON.parse(row.header)
+    assertStoredId(SessionId(row.session_id), header)
     assertVersion(header)
-    assertStoredId(SessionId(this.history.id), header)
-    if (header.isSeeded || header.parentSession !== this.history.parent) throw Error('NOT_BOUND')
-    return Object.freeze(header)
+    return {
+      header: Object.freeze(header), eventCount: Number(row.next_seq),
+      revision: SessionPersistenceRevision(`${header.id}/${row.next_seq}`),
+    }
   }
 
   async stat(id: SessionId, options?: Options) {
     options?.signal?.throwIfAborted()
-    if (id !== this.history.id) return undefined
-    const row = await this.history.stat()
-    if (!row) return undefined
-    if (!Number.isSafeInteger(row.count) || row.count < 0) throw Error('BAD_HISTORY')
-    return {
-      header: this.validate(materializeCreateHeader(row.header as unknown as SessionHeader)),
-      revision: SessionPersistenceRevision([this.instance,id,row.count].join('/')),
-      eventCount: row.count,
-    }
+    const [row] = await this.tx(db => db.rows('SELECT * FROM dsh_session WHERE tenant=? AND session_id=?',[this.tenant,id]))
+    return row && this.snapshot(row)
   }
 
   async list(options?: Options) {
-    const snapshot = await this.stat(SessionId(this.history.id), options)
-    return snapshot ? [snapshot] : []
+    options?.signal?.throwIfAborted()
+    const rows = await this.tx(db => db.rows('SELECT * FROM dsh_session WHERE tenant=?',[this.tenant]))
+    return rows.map(row => this.snapshot(row))
   }
 
-  async create(header: SessionHeader, options?: SessionPersistenceCreateOptions) {
+  async create(input: SessionHeader, options?: SessionPersistenceCreateOptions) {
     options?.signal?.throwIfAborted()
-    if (options?.parentSource || (options?.inheritedEventCount ?? 0) !== 0) throw Error('UNSUPPORTED_FORK')
-    const meta = this.validate(materializeCreateHeader(header))
-    if (await this.stat(meta.id)) throw new SessionAlreadyExistsError(meta.id)
-    return this.attach(meta, 'write', true, options)
+    const header = Object.freeze(materializeCreateHeader(input))
+    assertVersion(header)
+    if (header.isSeeded || options?.parentSource || options?.inheritedEventCount) throw Error('Session forks unsupported')
+    const created = await this.tx(db => db.run(
+      'INSERT INTO dsh_session (tenant,session_id,header) VALUES (?,?,?) ON DUPLICATE KEY UPDATE next_seq=next_seq',
+      [this.tenant,header.id,JSON.stringify(header)]))
+    if (!created) throw new SessionAlreadyExistsError(header.id)
+    this.notifyFlushed(header.id)
+    return this.attach(header,'write',0)
   }
 
   async open(id: SessionId, access: SessionAccess, options?: Options) {
-    const row = await this.stat(id, options)
+    const row = await this.stat(id,options)
     if (!row) throw new SessionPersistenceNotFoundError(id)
-    if (access !== 'read' && access !== 'write') throw Error('BAD_ACCESS')
-    return this.attach(row.header, access, false, options)
+    return this.attach(row.header,access,row.eventCount)
   }
 
   async flush() {
-    const failed: Error[] = []
-    await Promise.all([...this.handles].filter(h => h.access === 'write').map(async h => {
-      try { await h.flush() } catch { failed.push(lost(h.id)) }
-    }))
-    if (this.failed) failed.push(lost(SessionId(this.history.id)))
-    if (failed.length) throw new AggregateError(failed, 'SESSION_FLUSH_FAILED')
+    await Promise.all([...this.writers.values()].map(h => h.flush()))
   }
 
-  private async attach(header: SessionHeader, access: SessionAccess, create: boolean, options?: Options) {
+  private attach(header: SessionHeader, access: SessionAccess, cursor: number) {
     const { id } = header
-    const token = randomUUID()
-    const db = this.history
-    options?.signal?.throwIfAborted()
-    let cursor = 0
-    if (access === 'write') {
-      try { await db.acquire(token, create ? header as unknown as SafeJSON : undefined) }
-      catch (e) {
-        const code = (e as {code?:string})?.code
-        if (code === 'already_owned') throw new SessionAlreadyOwnedError(id)
-        if (code === 'already_exists') throw new SessionAlreadyExistsError(id)
-        throw lost(id)
-      }
-      try {
-        const row = await this.stat(id, options)
-        if (!row) throw lost(id)
-        cursor = row.eventCount
-      } catch (e) { await db.release(token); throw e }
-    }
+    if (access === 'write' && this.writers.has(id)) throw new SessionAlreadyOwnedError(id)
+    const prefix = [this.tenant,id]
     let tail = Promise.resolve()
     let closing: Promise<void> | undefined
-    let fenced = false
-    function enqueue<T>(op: string, opts: Options | undefined, work: () => Promise<T>): Promise<T> {
-      if (closing) return Promise.reject(new SessionHandleClosedError(id, op))
-      if (op !== 'read' && access === 'read') return Promise.reject(new SessionReadOnlyError(id, op))
-      const result = tail.then(() => {
-        opts?.signal?.throwIfAborted()
-        if (fenced) throw lost(id)
-        return work()
-      })
-      tail = result.then(() => undefined, () => undefined)
-      return result
-    }
-    async function write(fn: () => Promise<void>) {
-      try { await fn() } catch { fenced = true; throw lost(id) }
+    const active = (op: string) => {
+      if (closing) throw new SessionHandleClosedError(id,op)
+      if (access === 'read' && op !== 'read') throw new SessionReadOnlyError(id,op)
     }
     const handle: SessionHandle = {
       id, header, access, inheritedEventCount: SessionLogOffset(0),
-      read: (offset = 0, length = Number.MAX_SAFE_INTEGER, opts) => enqueue('read', opts, async () => {
-        if (![offset,length].every(n => Number.isSafeInteger(n) && n >= 0)) throw Error('BAD_RANGE')
-        const row = await this.stat(id, opts)
+      read: async (offset=0,length=Number.MAX_SAFE_INTEGER,opts) => {
+        active('read')
+        await tail
+        opts?.signal?.throwIfAborted()
+        check([offset,length].every(n => Number.isSafeInteger(n) && n >= 0))
+        const row = await this.stat(id,opts)
         if (!row) throw new SessionPersistenceNotFoundError(id)
-        const size = Math.min(length, row.eventCount - offset)
-        const events: SessionEvent[] = []
-        while (events.length < size) {
-          opts?.signal?.throwIfAborted()
-          const limit = Math.min(128, size - events.length)
-          const page = await db.read(offset + events.length, limit)
-          if (!page.length || page.length > limit) throw Error('BAD_HISTORY')
-          events.push(...structuredClone(page) as unknown as SessionEvent[])
-        }
-        assertContiguous(id, events, offset)
-        return { events: validateStoredEvents(header, events), eventState: 'shared-frozen' as const }
-      }),
-      async append(events, opts) {
+        const end = Math.min(row.eventCount, offset+length)
+        const rows = await this.tx(db => db.rows(
+          'SELECT payload FROM dsh_event WHERE tenant=? AND session_id=? AND seq>=? AND seq<? ORDER BY seq',
+          [...prefix,offset,end]))
+        check(rows.length === Math.max(0,end-offset),'bad_history')
+        const events = rows.map(row => JSON.parse(row.payload))
+        assertContiguous(id,events,offset)
+        return {events:validateStoredEvents(header,events),eventState:'shared-frozen'}
+      },
+      append: async (events,opts) => {
+        active('append')
+        opts?.signal?.throwIfAborted()
         const batch = materializeAppendBatch(events)
-        return enqueue('append', opts, async () => {
-          assertContiguous(id, batch, cursor)
-          validateStoredEvents(header, [...batch])
-          await write(() => batch.length ? db.append(token, cursor, batch as unknown as SafeJSON[]) : db.check(token))
+        if (!batch.length) return tail
+        // Never hide an earlier failed append from a later flush.
+        return tail = tail.then(async () => {
+          assertContiguous(id,batch,cursor)
+          validateStoredEvents(header,[...batch])
+          await this.tx(async db => {
+            check(await db.run('UPDATE dsh_session SET next_seq=? WHERE tenant=? AND session_id=? AND next_seq=?',
+              [cursor+batch.length,...prefix,cursor]),'invalid_sequence')
+            for (const event of batch) await db.run('INSERT INTO dsh_event VALUES (?,?,?,?)',
+              [...prefix,event.seq,JSON.stringify(event)])
+          })
           cursor += batch.length
+          this.notifyFlushed(id)
         })
       },
-      flush: opts => enqueue('flush', opts, () => write(() => db.check(token))),
-      close: () => closing ??= tail.then(async () => {
-        if (access === 'write') await write(() => db.release(token))
-      }).finally(() => this.handles.delete(handle)),
+      flush: async opts => {
+        active('flush')
+        opts?.signal?.throwIfAborted()
+        await tail
+      },
+      close: () => closing ??= tail.finally(() => {
+        if (access === 'write') this.writers.delete(id)
+      }),
       [Symbol.asyncDispose]() { return this.close() },
     }
-    this.handles.add(handle)
+    if (access === 'write') this.writers.set(id,handle)
     return handle
   }
-}
-
-export async function readLog(service: SessionPersistence, id: SessionId) {
-  const reader = await service.open(id, 'read')
-  try { return (await reader.read()).events } finally { await reader.close() }
 }

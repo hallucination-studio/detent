@@ -3,12 +3,8 @@ import { envelopeSchema, type Envelope } from '../contracts/domain.js'
 import { check, SafeError } from '../contracts/errors.js'
 
 export interface IngressRequest {
-  installationId: string
   headers: Readonly<Record<string, string | string[] | undefined>>
   body: Uint8Array
-}
-export interface IngressAdapter<Request = IngressRequest> {
-  authenticateAndNormalize(request: Request): Promise<Envelope>
 }
 export const MAX_BODY = 1_048_576
 export function digest(bytes: Uint8Array | string) {
@@ -29,10 +25,11 @@ export function parseBody(bytes: Uint8Array): unknown {
     // Node 24+ supplies the original token before integer precision is lost.
     return JSON.parse(text, (key: string, value: unknown, context?: {source?:string}) => {
       if (key === '__proto__') throw new SafeError('BAD_EVENT')
-      if (typeof value === 'number' && (key === 'id' || key === 'iid' || key.endsWith('_id'))) {
+      if (typeof value === 'number' && !Number.isSafeInteger(value) && (key === 'id' || key === 'iid' || key.endsWith('_id'))) {
         check(context?.source && /^[1-9]\d{0,19}$/.test(context.source))
         return context.source
       }
+      if (typeof value === 'number' && (key === 'id' || key === 'iid' || key.endsWith('_id'))) return String(value)
       return value
     })
   } catch { throw new SafeError('BAD_EVENT') }

@@ -82,7 +82,7 @@ describe('live stack cache', () => {
     expect(secrets.modelApiKey).toBe(baseEnv.CUSTOM_API_KEY)
     const prepared = await prepareStartEnv({
       stack, runId: 'custom', baseEnv, secrets,
-      inputEnv: { DETENT_ENROLLMENTS: JSON.stringify([{ installationId: 'test' }]),
+      inputEnv: { DETENT_HUB_PROJECT_ID:'3',
         DETENT_MODEL: 'chosen', DETENT_MODEL_BASE_URL: 'https://example.test/v1' },
     })
     try {

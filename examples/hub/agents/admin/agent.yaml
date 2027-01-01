@@ -1,0 +1,8 @@
+token: admin
+mention: "@detent-admin"
+priority: 100
+projects: ["*"]
+rules:
+  - events: [issue, note]
+    actions: [open, create]
+    task: Load administer and carry out the hub maintainer's request.

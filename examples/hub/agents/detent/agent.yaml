@@ -1,0 +1,20 @@
+token: bot
+mention: "@detent"
+priority: 50
+projects: ["*/detent", "*/ops_jumpserver"]
+observations:
+  execution: {projectId: "7", ref: main, source: api, job: execute, artifact: evidence.json, maxAgeSeconds: 120}
+rules:
+  - events: [issue, note]
+    actions: [open, create]
+    task: Consult maintain for code work and run for an operation in ops_jumpserver (project 7). Use gitlab_api to propose MRs.
+  - events: [pipeline]
+    refs: ["detent/*"]
+    statuses: [failed]
+    route: mr
+    task: Review failed CI and repair the same branch.
+  - projects: ["*/ops_jumpserver"]
+    events: [pipeline]
+    refs: [main]
+    statuses: [success]
+    task: Verify the approved operation via observe execution.

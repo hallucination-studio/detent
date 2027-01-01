@@ -1,0 +1,14 @@
+token: bot
+mention: "@quota-ledger"
+priority: 60
+projects: ["*/quota_ledger"]
+rules:
+  - events: [issue, note]
+    actions: [open, create]
+    task: Load audit and call observe with name audit. Only verified status is published.
+observations:
+  audit: {projectId: "2", ref: control, source: api, job: audit, artifact: evidence.json, maxAgeSeconds: 600}
+output:
+  mode: status_only
+  observation: audit
+  template: "Settlement audit: {status}"

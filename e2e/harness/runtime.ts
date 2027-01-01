@@ -1,5 +1,4 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createConnection } from 'node:net'
@@ -17,7 +16,7 @@ export interface Harness {
   gitlab: GitLab
   runId: string
   signal: AbortSignal
-  start(input: { env: NodeJS.ProcessEnv }): Promise<void>
+  start(input: { env: NodeJS.ProcessEnv; hooks:Record<string,number> }): Promise<void>
   inspect(input: { instance: string; projectId: number; scope: string }): Promise<unknown>
   stop(): Promise<void>
 }
@@ -25,7 +24,6 @@ export interface Harness {
 export interface RuntimeSecrets {
   gitlabTokens: Partial<Record<Actor, string>>
   adminToken?: string
-  hookSecrets?: Record<string, string[]>
   mysqlPassword?: string
   modelApiKey?: string
   modelApiKeyEnv?: string
@@ -62,7 +60,6 @@ export async function loadRuntimeSecrets(env: NodeJS.ProcessEnv, stack?: Stack):
   const cached = stack && stackCredentials(stack)
   const tokens: Partial<Record<Actor, string>> = { ...cached?.gitlabTokens }
   let adminToken = env.E2E_GITLAB_ADMIN_TOKEN?.trim() || cached?.adminToken
-  const hookSecrets: Record<string, string[]> = {}
   let mysqlPassword = env.E2E_MYSQL_PASSWORD?.trim() || env.E2E_MYSQL_ADMIN_PASSWORD?.trim() || undefined
   const modelApiKeyEnv = modelKeyName(env)
   let modelApiKey = env[modelApiKeyEnv]?.trim() || undefined
@@ -103,13 +100,6 @@ export async function loadRuntimeSecrets(env: NodeJS.ProcessEnv, stack?: Stack):
         const value = nestedTokens[actor]
         if (typeof value === 'string' && value.length > 0) tokens[actor] = value
       }
-      if (obj.hookSecrets && typeof obj.hookSecrets === 'object' && !Array.isArray(obj.hookSecrets)) {
-        for (const [k, v] of Object.entries(obj.hookSecrets as Record<string, unknown>)) {
-          if (Array.isArray(v) && v.every(item => typeof item === 'string' && item.length >= 16)) {
-            hookSecrets[k] = [...v]
-          }
-        }
-      }
       if (!mysqlPassword && typeof obj.mysqlPassword === 'string' && obj.mysqlPassword.length > 0) {
         mysqlPassword = obj.mysqlPassword
       }
@@ -141,7 +131,6 @@ export async function loadRuntimeSecrets(env: NodeJS.ProcessEnv, stack?: Stack):
   return {
     gitlabTokens: tokens,
     ...(adminToken ? { adminToken } : {}),
-    ...(Object.keys(hookSecrets).length > 0 ? { hookSecrets } : {}),
     ...(mysqlPassword ? { mysqlPassword } : {}),
     ...(modelApiKey ? { modelApiKey, modelApiKeyEnv } : {}),
   }
@@ -152,52 +141,14 @@ function collectSecretValues(secrets: RuntimeSecrets): string[] {
   for (const token of Object.values(secrets.gitlabTokens)) {
     if (token) values.push(token)
   }
-  if (secrets.hookSecrets) {
-    for (const list of Object.values(secrets.hookSecrets)) {
-      values.push(...list)
-    }
-  }
   if (secrets.adminToken) values.push(secrets.adminToken)
   if (secrets.mysqlPassword) values.push(secrets.mysqlPassword)
   if (secrets.modelApiKey) values.push(secrets.modelApiKey)
   return values
 }
 
-export function extractInstallationIds(rawEnrollments: string | undefined): string[] {
-  if (!rawEnrollments) {
-    throw new Error('DETENT_ENROLLMENTS is required to start Detent service')
-  }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(rawEnrollments)
-  } catch {
-    throw new Error('DETENT_ENROLLMENTS is not valid JSON')
-  }
-  if (!Array.isArray(parsed) || parsed.length === 0) {
-    throw new Error('DETENT_ENROLLMENTS must be a non-empty array')
-  }
-  const ids: string[] = []
-  const seen = new Set<string>()
-  for (const item of parsed) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      throw new Error('Each enrollment entry must be an object')
-    }
-    const id = (item as Record<string, unknown>).installationId
-    if (typeof id !== 'string' || !id.trim()) {
-      throw new Error('Each enrollment entry must include installationId')
-    }
-    if (seen.has(id)) {
-      throw new Error(`Duplicate installationId in DETENT_ENROLLMENTS: ${redactText(id)}`)
-    }
-    seen.add(id)
-    ids.push(id)
-  }
-  return ids
-}
-
 export interface PreparedRuntimeFiles {
   tempDir: string
-  hooksFile: string
   gitlabTokenFile: string
   mysqlPasswordFile?: string
   env: NodeJS.ProcessEnv
@@ -212,7 +163,6 @@ export async function prepareStartEnv(options: {
   tempDir?: string
 }): Promise<PreparedRuntimeFiles> {
   const safeRunId = validateRunId(options.runId)
-  const installationIds = extractInstallationIds(options.inputEnv.DETENT_ENROLLMENTS)
   const botToken = options.secrets.gitlabTokens.bot
   if (!botToken) {
     throw new Error('Missing bot GitLab token in runtime secrets')
@@ -221,20 +171,9 @@ export async function prepareStartEnv(options: {
   const merged = { ...options.baseEnv, ...options.inputEnv }
   const apiKeyEnv = modelKeyName(merged)
   const tempDir = options.tempDir ?? (await mkdtemp(join(tmpdir(), `detent-e2e-${safeRunId}-`)))
-  const hooksFile = join(tempDir, 'hooks.json')
   const gitlabTokenFile = join(tempDir, 'gitlab-tokens.json')
-
-  const hooksMap: Record<string, string[]> = {}
-  const tokenMap: Record<string, string> = {}
-  for (const id of installationIds) {
-    const provided = options.secrets.hookSecrets?.[id]
-    hooksMap[id] =
-      provided && provided.length > 0 ? provided : [randomBytes(24).toString('base64url')]
-    tokenMap[id] = botToken
-  }
-
-  await writeFile(hooksFile, JSON.stringify(hooksMap), { mode: 0o600 })
-  await writeFile(gitlabTokenFile, JSON.stringify(tokenMap), { mode: 0o600 })
+  const tokens = {bot:botToken,admin:options.secrets.adminToken}
+  await writeFile(gitlabTokenFile, JSON.stringify(tokens), { mode: 0o600 })
 
   let mysqlPasswordFile: string | undefined
   if (options.secrets.mysqlPassword && !options.inputEnv.DETENT_MYSQL_PASSWORD_FILE) {
@@ -247,25 +186,17 @@ export async function prepareStartEnv(options: {
     DETENT_MODEL_API_KEY_ENV: apiKeyEnv,
     ...(merged.DETENT_MODEL_BASE_URL || !merged.DEEPSEEK_BASE_URL ? {} : { DETENT_MODEL_BASE_URL: merged.DEEPSEEK_BASE_URL }),
     ...(merged.DETENT_MODEL || !merged.DETENT_MODEL_NAME ? {} : { DETENT_MODEL: merged.DETENT_MODEL_NAME }),
-    DETENT_PROMETHEUS_URL: merged.DETENT_PROMETHEUS_URL || merged.PROMETHEUS_URL || options.stack.prometheusOrigin,
+    DETENT_GITLAB_ORIGIN: options.stack.gitlabOrigin,
+    DETENT_HUB_REF: options.inputEnv.DETENT_HUB_REF || 'main',
     DETENT_MODE: merged.DETENT_MODE || 'dev',
     DETENT_PORT: options.inputEnv.DETENT_PORT || String(options.stack.ports.localWebhook),
     DETENT_MYSQL_HOST: options.inputEnv.DETENT_MYSQL_HOST || options.stack.mysqlHost,
     DETENT_MYSQL_PORT: options.inputEnv.DETENT_MYSQL_PORT || String(options.stack.mysqlPort),
     DETENT_MYSQL_DATABASE: options.inputEnv.DETENT_MYSQL_DATABASE || options.stack.mysqlDatabase,
     DETENT_MYSQL_USER: options.inputEnv.DETENT_MYSQL_USER || options.stack.mysqlUser,
-    DETENT_HOOK_SECRETS_FILE: hooksFile,
-    DETENT_GITLAB_TOKEN_FILE: gitlabTokenFile,
+    DETENT_WEBHOOK_SECRET: merged.DETENT_WEBHOOK_SECRET,
+    DETENT_TOKENS: gitlabTokenFile,
     ...(mysqlPasswordFile ? { DETENT_MYSQL_PASSWORD_FILE: mysqlPasswordFile } : {}),
-  }
-  // Only the dedicated quota audit identity reaches the service, not the seed
-  // or observer credentials used by the harness.
-  if (env.DETENT_MODE === 'dev' && options.inputEnv.DETENT_E2E_QUOTA &&
-      !env.DETENT_AUDIT_MYSQL_USER && merged.E2E_QUOTA_AUDIT_USER && merged.E2E_QUOTA_AUDIT_PASSWORD) {
-    const auditPasswordFile = join(tempDir, 'quota-audit-password')
-    await writeFile(auditPasswordFile, `${merged.E2E_QUOTA_AUDIT_PASSWORD}\n`, {mode:0o600})
-    env.DETENT_AUDIT_MYSQL_USER = merged.E2E_QUOTA_AUDIT_USER
-    env.DETENT_AUDIT_MYSQL_PASSWORD_FILE = auditPasswordFile
   }
   // Never pass direct GitLab token env vars into the Detent service process.
   delete env.GITLAB_BOT_TOKEN
@@ -278,7 +209,7 @@ export async function prepareStartEnv(options: {
     env[apiKeyEnv] = options.secrets.modelApiKey
   }
 
-  return { tempDir, hooksFile, gitlabTokenFile, mysqlPasswordFile, env }
+  return { tempDir, gitlabTokenFile, mysqlPasswordFile, env }
 }
 
 async function waitForPort(host: string, port: number, signal: AbortSignal, timeoutMs = 30_000): Promise<void> {
@@ -376,7 +307,7 @@ export async function createHarness(options: CreateHarnessOptions): Promise<Harn
     return dbPool
   }
 
-  const start: Harness['start'] = async ({ env: inputEnv }) => {
+  const start: Harness['start'] = async ({ env: inputEnv, hooks }) => {
     if (child) {
       throw new Error('Harness service is already started for this runtime')
     }
@@ -387,7 +318,7 @@ export async function createHarness(options: CreateHarnessOptions): Promise<Harn
       runId,
       stack: options.stack,
       baseEnv,
-      inputEnv,
+      inputEnv: {...inputEnv,DETENT_WEBHOOK_URL:new URL('/hooks/gitlab',hookOrigin).href},
       secrets,
     })
     tempDir = prepared.tempDir
@@ -397,17 +328,15 @@ export async function createHarness(options: CreateHarnessOptions): Promise<Harn
       database: prepared.env.DETENT_MYSQL_DATABASE || options.stack.mysqlDatabase,
       user: prepared.env.DETENT_MYSQL_USER || options.stack.mysqlUser,
     }
-    let hookSecrets: Record<string, string[]>
     let config: ReturnType<typeof loadConfig>
     try {
       config = loadConfig(prepared.env)
-      hookSecrets = JSON.parse(await readFile(prepared.hooksFile, 'utf8'))
-      secretValues.push(...Object.values(hookSecrets).flat())
+      secretValues.push(config.webhookSecret)
       if (!config.modelConfig.apiKeyEnv || !prepared.env[config.modelConfig.apiKeyEnv]?.trim()) {
         throw new Error('Missing required real model credential')
       }
-      if (config.enrollments.some(binding => binding.instance !== options.stack.gitlabOrigin)) {
-        throw new Error('Enrollment is outside the reusable GitLab stack')
+      if (config.instance !== options.stack.gitlabOrigin || String(hooks.hub)!==config.hubProjectId) {
+        throw new Error('Hub is outside the reusable GitLab stack')
       }
     } catch (error) {
       await stop()
@@ -426,7 +355,12 @@ export async function createHarness(options: CreateHarnessOptions): Promise<Harn
 
     // Redact complete lines even when a credential spans multiple pipe chunks.
     for (const input of [proc.stdout, proc.stderr]) {
-      createInterface({ input }).on('line', line => appendBounded(recentLogs, line, secretValues))
+      createInterface({ input }).on('line', line => {
+        appendBounded(recentLogs, line, secretValues)
+        if (line.startsWith('{"event":"')) {
+          process.stderr.write(`[detent] ${redactText(line, secretValues)}\n`)
+        }
+      })
     }
     proc.once('exit', (code, sig) => {
       earlyExit = { code, signal: sig }
@@ -458,13 +392,14 @@ export async function createHarness(options: CreateHarnessOptions): Promise<Harn
           intervalMs: 250,
         },
       )
-      for (const binding of config.enrollments) {
-        const url = new URL(`/hooks/gitlab/${binding.installationId}`, hookOrigin).href
+      for (const projectId of Object.values(hooks)) {
+        if (projectId===hooks.hub && config.tokens.admin) continue
+        const url = config.webhookUrl!
         const hook = await gitlab.request<{id: number; url: string}>('root_owner', 'POST',
-          `/projects/${binding.projectId}/hooks`, { signal: startupAbort.signal, body: {
-            url, token: hookSecrets[binding.installationId]![0], enable_ssl_verification: true,
+          `/projects/${projectId}/hooks`, { signal: startupAbort.signal, body: {
+            url, token: config.webhookSecret, enable_ssl_verification: true,
             push_events: true, pipeline_events: true, merge_requests_events: true,
-            issues_events: true, note_events: true, job_events: true,
+            issues_events: true, note_events: true,
           } })
         if (hook.status !== 201 || hook.data?.url !== url || !Number.isSafeInteger(hook.data.id)) {
           throw new Error(`GitLab project hook registration failed (${hook.status})`)
@@ -485,89 +420,23 @@ export async function createHarness(options: CreateHarnessOptions): Promise<Harn
     const pool = await ensurePool()
     const normalizedScope = scope.trim().toLowerCase()
 
-    if (normalizedScope === 'events' || normalizedScope === 'ingress') {
-      const [rows] = await pool.execute(
-        `SELECT e.id, e.kind, e.origin, e.state, e.reason, e.policy_sha AS policyRevision, e.attempts,
-                e.conflicted, e.received_at, e.payload->>'$.providerObject.id' AS providerId,
-                e.payload->>'$.status' AS status, w.state AS delivery, w.outcome,
-                w.admission_sha AS workRevision
-           FROM ingress_event e LEFT JOIN wake_delivery w ON w.event_id = e.id
-          WHERE e.instance_id = ? AND e.project_id = ?
-          ORDER BY e.id DESC
-          LIMIT 50`,
-        [instance, projectId],
-      )
-      return { scope: 'events', instance, projectId, rows }
-    }
-
-    if (normalizedScope === 'routes' || normalizedScope === 'deliveries') {
-      const [rows] = await pool.execute(
-        `SELECT r.id AS route_id, r.route_kind, r.classification, r.epoch, r.lease_until,
-                w.event_id, w.state, w.outcome, w.attempts, w.admission_sha
-           FROM thread_route r
-           LEFT JOIN wake_delivery w ON w.route_id = r.id
-          WHERE r.instance_id = ? AND r.project_id = ?
-          ORDER BY r.id DESC, w.event_id DESC
-          LIMIT 50`,
-        [instance, projectId],
-      )
-      return { scope: 'routes', instance, projectId, rows }
-    }
-
-    if (normalizedScope === 'repairs') {
-      const [rows] = await pool.execute(
-        `SELECT mr_iid, incident_generation, slot, starting_sha, resulting_sha, state, reserved_at
-           FROM repair_attempt
-          WHERE instance_id = ? AND project_id = ?
-          ORDER BY reserved_at DESC, slot ASC
-          LIMIT 50`,
-        [instance, projectId],
-      )
-      return { scope: 'repairs', instance, projectId, rows }
-    }
-
-    if (normalizedScope === 'sessions') {
-      const [rows] = await pool.execute(
-        `SELECT HEX(session_id) AS session_id, route_id, project_key, next_seq, writer_epoch
-           FROM dsh_session
-          WHERE project_id = ?
-          ORDER BY next_seq DESC
-          LIMIT 50`,
-        [projectId],
-      )
-      return { scope: 'sessions', instance, projectId, rows }
-    }
-
-    const [eventCounts] = await pool.execute(
-      `SELECT state, COUNT(*) AS count
-         FROM ingress_event
-        WHERE instance_id = ? AND project_id = ?
-        GROUP BY state`,
-      [instance, projectId],
-    )
-    const [deliveryCounts] = await pool.execute(
-      `SELECT w.state, w.outcome, COUNT(*) AS count
-         FROM wake_delivery w
-         JOIN thread_route r ON r.id = w.route_id
-        WHERE r.instance_id = ? AND r.project_id = ?
-        GROUP BY w.state, w.outcome`,
-      [instance, projectId],
-    )
-    const [repairCounts] = await pool.execute(
-      `SELECT state, COUNT(*) AS count
-         FROM repair_attempt
-        WHERE instance_id = ? AND project_id = ?
-        GROUP BY state`,
-      [instance, projectId],
-    )
-    return {
-      scope: normalizedScope || 'summary',
-      instance,
-      projectId,
-      events: eventCounts,
-      deliveries: deliveryCounts,
-      repairs: repairCounts,
-    }
+    const sessions = normalizedScope === 'sessions' || normalizedScope === 'routes'
+    const [rows] = await pool.execute(sessions ?
+      `SELECT payload->>'$.sessionId' AS session_id, payload->>'$.meta.thread.kind' AS kind,
+              payload->>'$.meta.thread.threadId' AS thread
+         FROM dsh_kv WHERE unit_name='im_sessions' AND bucket='sessions'
+          AND payload->>'$.meta.thread.instance'=? AND payload->>'$.meta.thread.projectId'=?
+         ORDER BY CAST(payload->>'$.lastActiveAt' AS UNSIGNED) DESC LIMIT 50` :
+      `SELECT payload->>'$.message.referrer.event' AS kind, payload->>'$.message.referrer.origin' AS origin,
+              payload->>'$.message.referrer.providerObject.id' AS providerId,
+              payload->>'$.message.referrer.status' AS status,
+              COALESCE(payload->>'$.outcome.kind',payload->>'$.dispatch') AS state,
+              payload->>'$.outcome.by' AS delivery
+         FROM dsh_kv WHERE unit_name='im_messages' AND bucket='messages'
+          AND payload->>'$.message.via'='platform'
+          AND payload->>'$.message.referrer.instance'=? AND payload->>'$.message.referrer.projectId'=?
+         ORDER BY CAST(payload->>'$.storedAt' AS UNSIGNED) DESC LIMIT 50`, [instance,String(projectId)])
+    return {scope:sessions?'sessions':'events',instance,projectId,rows}
   }
 
   const stop: Harness['stop'] = async () => {

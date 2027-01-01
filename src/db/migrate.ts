@@ -11,7 +11,7 @@ export async function migrate(tx:Transaction) {
     await tx(async db=>{
       await db.run(ddl)
       const [row]=await db.rows('SELECT TABLE_COMMENT AS version_tag FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=?',[name])
-      check(row?.version_tag==='detent:1','schema_mismatch')
+      check(row?.version_tag==='detent:2','schema_mismatch')
     })
   }
 }

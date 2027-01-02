@@ -54,4 +54,8 @@ it('requires a numeric hub, named tokens and a fixed secret and defaults to main
   expect(()=>loadConfig({...baseEnv,DETENT_TOKENS:'{}'})).toThrow('CONFIG_INVALID')
   expect(()=>loadConfig({...baseEnv,DETENT_WEBHOOK_SECRET:''})).toThrow('CONFIG_INVALID')
   expect(loadConfig({...baseEnv,DETENT_HUB_REF:undefined}).hubRef).toBe('main')
+  expect(loadConfig({...baseEnv}).host).toBe('127.0.0.1')
+  expect(loadConfig({...baseEnv,DETENT_HOST:'10.244.0.12'}).host).toBe('10.244.0.12')
+  expect(()=>loadConfig({...baseEnv,DETENT_HOST:'0.0.0.0'})).toThrow('CONFIG_INVALID')
+  expect(()=>loadConfig({...baseEnv,DETENT_HOST:'::'})).toThrow('CONFIG_INVALID')
 })

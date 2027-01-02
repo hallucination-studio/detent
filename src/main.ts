@@ -25,6 +25,7 @@ export async function startService(config:Config, deps:Partial<HostDeps>={}) {
   const hub = (clients.get('admin') ?? clients.get('bot') ?? clients.values().next().value!).git
   const ctx = new Context()
   const hosts = new Map<string,Awaited<ReturnType<typeof createDshHost>>>()
+  const live = new Set<Awaited<ReturnType<typeof createDshHost>>>()
   const db = deps.storage ? undefined : await connectStore(config)
   const storage = deps.storage ?? mysqlBackend(db!.tx)
   let current:string|undefined
@@ -41,12 +42,16 @@ export async function startService(config:Config, deps:Partial<HostDeps>={}) {
       if (previous?.catalog===catalog) return
       if (previous) {
         hosts.delete(id)
+        await previous.drain()
         await previous.close()
+        live.delete(previous)
         continue // HEAD may have moved again during the drain.
       }
       if (!catalog) return
       const client = clients.get(catalog.token)!
-      hosts.set(id,await createDshHost(config,catalog,client.git,client.id,{root:resolve('.cache/detent'),...deps,storage}))
+      const host = await createDshHost(config,catalog,client.git,client.id,{root:resolve('.cache/detent'),...deps,storage})
+      live.add(host)
+      hosts.set(id,host)
     }
   }
 
@@ -73,15 +78,15 @@ export async function startService(config:Config, deps:Partial<HostDeps>={}) {
     try {
       await ctx.fiber.dispose()
       await pending?.catch(()=>{})
+      await Promise.all([...live].map(host=>host.close()))
       await Promise.allSettled(swaps.values())
-      await Promise.all([...hosts.values()].map(host=>host.close()))
     } finally { await db?.close() }
   }
   try {
     await db?.migrate()
     await refresh()
     await Promise.all(swaps.values())
-    await ctx.plugin(WebServer,{host:'127.0.0.1',port:config.port})
+    await ctx.plugin(WebServer,{host:config.host,port:config.port})
     registerRoutes(ctx.webServer,config,{
       inspect(key) {
         for (const host of hosts.values()) {

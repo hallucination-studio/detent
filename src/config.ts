@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { readFileSync } from 'node:fs'
+import { isIP } from 'node:net'
 import { nameSchema, providerIdSchema, refSchema } from './contracts/domain.js'
 import { check, SafeError } from './contracts/errors.js'
 
@@ -12,6 +13,7 @@ const devInstance = z.url({protocol:/^https?$/}).refine(s => new URL(s).origin =
 const secret = z.string().regex(/^[!-~]{1,256}$/)
 const tokens = z.record(nameSchema,secret).refine(map=>Object.keys(map).length>0)
 const file = z.string().regex(/^\/[^\0]+$/)
+const hostLiteral = z.string().refine(s => isIP(s) !== 0 && !/^(?:0\.0\.0\.0|(?::|[0:]+)(?:0\.0\.0\.0)?)$/i.test(s))
 const port = z.coerce.number().int().min(1).max(65535)
 const apiKeyEnvSchema = z.string().regex(/^[A-Z][A-Z0-9_]{0,95}_API_KEY$/)
   .refine(key => !/gitlab|mysql|password|secret|token|hook/i.test(key)).default('DEEPSEEK_API_KEY')
@@ -67,7 +69,8 @@ export interface ModelConfig {
 const envSchema = z.object({
   DETENT_GITLAB_ORIGIN: devInstance, DETENT_HUB_PROJECT_ID:providerIdSchema, DETENT_HUB_REF:refSchema.default('main'),
   DETENT_TOKENS:z.string().min(1), DETENT_WEBHOOK_SECRET:secret,
-  DETENT_WEBHOOK_URL:z.url({protocol:/^https?$/}).optional(), DETENT_PORT: port.default(8080),
+  DETENT_WEBHOOK_URL:z.url({protocol:/^https?$/}).optional(),
+  DETENT_HOST: hostLiteral.default('127.0.0.1'), DETENT_PORT: port.default(8080),
   DETENT_MYSQL_HOST: z.string().regex(/^[a-zA-Z0-9._:-]{1,253}$/).default('127.0.0.1'),
   DETENT_MYSQL_PORT: port.default(3306),
   DETENT_MYSQL_USER: z.string().regex(/^[a-zA-Z0-9_-]{1,32}$/).default('detent'),
@@ -106,7 +109,7 @@ export function loadConfig(env: NodeJS.ProcessEnv) {
       instance: (vars.DETENT_MODE==='dev'?devInstance:strictInstance).parse(vars.DETENT_GITLAB_ORIGIN),
       hubProjectId:vars.DETENT_HUB_PROJECT_ID, hubRef:vars.DETENT_HUB_REF,
       tokens:credentials, webhookSecret:vars.DETENT_WEBHOOK_SECRET, webhookUrl:vars.DETENT_WEBHOOK_URL,
-      port: vars.DETENT_PORT, mode: vars.DETENT_MODE, modelConfig,
+      port: vars.DETENT_PORT, host: vars.DETENT_HOST, mode: vars.DETENT_MODE, modelConfig,
       tlsProxy: vars.DETENT_TLS_PROXY === '1',
       mysql: {
         host:vars.DETENT_MYSQL_HOST, port:vars.DETENT_MYSQL_PORT,

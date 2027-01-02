@@ -27,13 +27,15 @@ export DETENT_HUB_REF=main
 export DETENT_TOKENS=/run/secrets/detent-tokens.json   # or inline JSON: '{"admin":"...","bot":"..."}'
 export DETENT_WEBHOOK_URL=https://detent.example.invalid/hooks/gitlab
 export DETENT_WEBHOOK_SECRET=your-fixed-webhook-secret
+export DETENT_HOST=127.0.0.1   # or concrete Pod interface IP (e.g. Kubernetes status.podIP)
+export DETENT_PORT=8080
 export DETENT_MYSQL_HOST=127.0.0.1
 export DETENT_MYSQL_PASSWORD_FILE=/run/secrets/detent-mysql-password
 export DETENT_TLS_PROXY=1
 ```
 
-- **`DETENT_TOKENS`**: JSON object (or absolute path to a JSON file) mapping token names (such as `admin` and `bot`) to GitLab tokens. Startup discovers each account's numeric `userId` via `GET /api/v4/user` to suppress cross-bot self-echoes automatically.
-- **`DETENT_WEBHOOK_URL` & `DETENT_WEBHOOK_SECRET`**: All Project Hooks and Group Hooks point to `POST /hooks/gitlab` using `DETENT_WEBHOOK_SECRET`. When `admin` token and `DETENT_WEBHOOK_URL` are configured, startup idempotently ensures `hub` itself has the Detent webhook attached on GitLab (and if `hub` is empty on Day 0, exposes a bootstrap `@detent-admin` agent to initialize `hub`).
+- **`DETENT_TOKENS`**: JSON object (or absolute path to a JSON file) mapping dedicated bot service token names (such as `admin` and `bot`) to GitLab tokens. Use dedicated bot accounts (provisioned with `skip_confirmation: true` so GitLab CI pipelines are permitted) separate from human operator accounts, since startup discovers each configured bot account's numeric `userId` via `GET /api/v4/user` to suppress bot self-echoes automatically.
+- **`DETENT_WEBHOOK_URL`, `DETENT_WEBHOOK_SECRET` & `DETENT_HOST`**: All Project Hooks and Group Hooks point to `POST /hooks/gitlab` using `DETENT_WEBHOOK_SECRET` (`DETENT_HOST` defaults to `127.0.0.1`; pass a concrete interface IP such as Kubernetes `status.podIP` when binding a Pod network interface directly, as `@deepseek-ai/dsh-host-webserver` forbids wildcard `0.0.0.0`/`::`). On self-hosted GitLab targeting private-network or container webhook hosts, add the Detent webhook host to GitLab's `outbound_local_requests_whitelist`. When `admin` token and `DETENT_WEBHOOK_URL` are configured, startup idempotently ensures `hub` itself has the Detent webhook attached on GitLab (and if `hub` is empty on Day 0, exposes a bootstrap `@detent-admin` agent to initialize `hub`).
 
 Model configuration defaults to `deepseek-official` (`deepseek-v4-pro`, `https://api.deepseek.com/anthropic`, credential reference `DETENT_MODEL_API_KEY_ENV` defaulting to `DEEPSEEK_API_KEY`).
 

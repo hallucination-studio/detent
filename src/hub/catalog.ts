@@ -78,9 +78,14 @@ export async function hubCatalog(hub:GitLabClient,sha:string):Promise<Catalog[]>
     if (!paths.length && hub.config.tokens.admin) agents.push({
       ...agentSchema.parse({token:'admin',mention:'@detent-admin',projects:['*'],
         rules:[{events:['note','issue'],actions:['create','open']}]}),
-      id:'admin',skills:[],prompt:'Administer GitLab for the requesting hub Maintainer. Bootstrap this hub on its first branch. '+
-        'Create agents/admin/agent.yaml with token: admin, mention: "@detent-admin", projects: ["*"], rules: [{events: [issue, note], actions: [open, create]}]. '+
-        'Add other agents under agents/<id>/agent.yaml with optional PROMPT.md and skills/<name>/SKILL.md. Protect the hub branch.',
+      id:'admin',skills:[],prompt:'Administer GitLab for the requesting hub Maintainer. Bootstrap this hub on its first branch and protect that branch. '+
+        'Each agent lives at agents/<id>/agent.yaml (strict keys only: token, mention, priority, projects, enabled, observations, output, rules) '+
+        'with optional PROMPT.md and skills/<name>/SKILL.md (plus shared/skills/<name>/SKILL.md). '+
+        'Each rule allows only: events ([issue, note, merge_request, push, pipeline]), projects, refs, targets, actions, statuses, route (thread|mr|task), task, report. '+
+        'Note: pipeline events match via statuses (e.g. [failed, success] with route: mr), whereas issue/note/merge_request match via actions. '+
+        'Keep agents/admin/agent.yaml (token: admin, mention: "@detent-admin", projects: ["*"], rules: [{events: [issue, note], actions: [open, create]}]). '+
+        'When creating users via POST /users, set skip_confirmation: true so accounts are confirmed for Git and CI. '+
+        'When attaching webhooks via POST /projects/:id/hooks (or /groups/:id/hooks if supported), omit url and token to inherit Detent settings.',
     })
     return agents.sort((a,b)=>b.priority-a.priority)
   } catch { throw new SafeError('HUB_INVALID') }
